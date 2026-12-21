@@ -2,9 +2,16 @@
 
 一款适用于 **Windows 11 x64** 的桌面歌词工具。跟随网易云音乐等播放器显示双行歌词，支持逐字淡入、背景柔焦和手动校准。
 
-**[下载 LumaLyrics.exe](https://github.com/tjzy850120-code/LumaLyrics/releases/latest/download/LumaLyrics.exe)**（约 199 MB）　·　[查看版本说明和校验值](https://github.com/tjzy850120-code/LumaLyrics/releases/latest)
+**[下载最新版 LumaLyrics.exe](https://github.com/tjzy850120-code/LumaLyrics/releases/latest/download/LumaLyrics.exe)**（约 199 MB）　·　[版本说明和 SHA-256 校验值](https://github.com/tjzy850120-code/LumaLyrics/releases/latest)
 
-![Luma Lyrics 双行桌面歌词预览](reports/preview.png)
+## [v1.0.1](https://github.com/tjzy850120-code/LumaLyrics/releases/tag/v1.0.1) 更新
+
+- **当前字轻轻抬起**。轻雾淡入时，只有唱到的字会抬起再落回，其余文字保持对齐。预告行也不再随机错落。
+- **逐行淡入最长 6 秒**。没有逐词时间时，歌词从原先的半个句间隔亮完，改为用句间隔的 75%，最长 6 秒。有逐词时间的歌词仍按原节奏显示。
+
+![轻雾淡入时，“光”字抬起，其他字保持对齐](reports/lift-active.png)
+
+**从旧版升级**　右键点击系统托盘中的 Luma Lyrics 图标并退出，用新版覆盖原来的 `LumaLyrics.exe`，再重新打开。设置、单曲偏移和歌词缓存会保留。需要回退时可下载 [v1.0.0](https://github.com/tjzy850120-code/LumaLyrics/releases/tag/v1.0.0)。
 
 ## 第一次使用
 

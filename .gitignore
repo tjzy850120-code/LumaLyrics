@@ -9,6 +9,7 @@ backup/
 HANDOFF.md
 /reports/*
 !/reports/preview.png
+!/reports/lift-active.png
 !/reports/blur-after.png
 .vs/
 *.log
