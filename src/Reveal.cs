@@ -5,9 +5,18 @@ using System.Windows.Media.Effects;
 namespace Luma;
 
 // All cue times use the player's clock. Nothing here accumulates frame deltas.
-readonly record struct Cue(int Index, int Length, double Start, double Finish, double Offset)
+readonly record struct Cue(int Index, int Length, double Start, double Finish)
 {
     public Glow Light { get; init; }
+    public double LiftStart { get; init; }
+    public double LiftEnd { get; init; }
+    public double Lift(double ms)
+    {
+        if (ms <= LiftStart || ms >= LiftEnd) return 0;
+        double ramp = Math.Min(320, (LiftEnd - LiftStart) * .45);
+        double u = Math.Min(1, Math.Min(ms - LiftStart, LiftEnd - ms) / ramp);
+        return u * u * u * (10 + u * (6 * u - 15));
+    }
     public double Progress(double ms)
     {
         if (ms >= Finish) return 1;
@@ -54,32 +63,24 @@ static class Reveal
         var cues = new Cue[cells.Count];
         if (cues.Length == 0) return cues;
 
-        // Keep the same contour when a preview is promoted or playback seeks.
-        // A smooth baseline carries most of the motion, with a little variation per glyph.
-        int seed = line.At;
-        foreach (char ch in line.Text) seed = unchecked(seed * 31 + ch);
-        var random = new Random(seed);
-        double phase = line.At * .007 + line.Text[0] * .11;
         void Set(int i, double start, double finish)
-        {
-            double offset = .075 * Math.Sin(phase + i * 1.35) + .035 * (2 * random.NextDouble() - 1);
-            if (i > 0)
-            {
-                double previous = cues[i - 1].Offset;
-                offset = Math.Clamp(offset, previous - .12, previous + .12);
-            }
-            cues[i] = new(cells[i].index, cells[i].length, start, finish, offset);
-        }
+            => cues[i] = new(cells[i].index, cells[i].length, start, finish);
         if (line.Parts.Length == 0)
         {
-            // Stagger three-character fades by one slot. The last fade still
-            // ends at precisely half the line, including short one-word lines.
-            double half = Math.Max(0, (until - line.At) / 2);
-            double slot = half / (cells.Count + Overlap - 1);
+            // Give each glyph its own beat, while keeping the three overlapping fades.
+            double duration = Math.Clamp((until - line.At) * .75, 0, 6000);
+            double beat = duration / cells.Count;
+            double slot = duration / (cells.Count + Overlap - 1);
+            var fades = new Cue[cells.Count];
             for (int i = 0; i < cells.Count; i++)
-                Set(i, line.At + i * slot, i == cells.Count - 1 ? line.At + half : line.At + (i + Overlap) * slot);
-            AddLight(cues, cues);
-            return cues;
+            {
+                bool last = i == cells.Count - 1;
+                Set(i, line.At + i * beat, line.At + (last ? duration : (i + 1) * beat));
+                fades[i] = cues[i] with { Start = line.At + i * slot,
+                    Finish = line.At + (last ? duration : (i + Overlap) * slot) };
+            }
+            AddAccents(cues, fades);
+            return fades;
         }
         int cursor = 0;
         foreach (var part in line.Parts)
@@ -117,11 +118,19 @@ static class Reveal
                 finish = Math.Min(cues[i + 1].Finish, finish + reach);
             blended[i] = cue with { Start = start, Finish = finish };
         }
-        AddLight(cues, blended);
+        AddAccents(cues, blended);
         return blended;
     }
-    static void AddLight(Cue[] sung, Cue[] result)
+    static void AddAccents(Cue[] sung, Cue[] result)
     {
+        // Clip overlapping word stamps so only one glyph can leave the baseline.
+        double next = double.PositiveInfinity;
+        for (int i = sung.Length - 1; i >= 0; i--)
+        {
+            if (sung[i].Finish <= sung[i].Start) continue;
+            result[i] = result[i] with { LiftStart = sung[i].Start, LiftEnd = Math.Min(next, sung[i].Finish) };
+            next = Math.Min(next, sung[i].Start);
+        }
         double Peak(int i) => (sung[i].Start + sung[i].Finish) * .5;
         for (int first = 0; first < sung.Length;)
         {
@@ -171,7 +180,7 @@ sealed class MistStrip
         readonly WriteableBitmap bitmap;
         readonly int stride;
         readonly double travel;
-        int previous = -1;
+        int previous = -1, previousShift = -1;
 
         public Cell(double x, Rect bounds, Int32Rect source, double lift, BitmapSource full, BitmapSource mid,
                     BitmapSource blurred, BitmapSource halo)
@@ -194,30 +203,30 @@ sealed class MistStrip
             soft = Read(blurred);
         }
 
-        public BitmapSource At(double u, byte[] pixels)
+        public BitmapSource At(double u, double lift, byte[] pixels)
         {
             int step = (int)Math.Round(u * 1024);
-            if (step == previous) return bitmap;
+            int shift = (int)Math.Round(travel * lift * 256);
+            if (step == previous && shift == previousShift) return bitmap;
             previous = step;
+            previousShift = shift;
             // Match both endpoint opacity and position before the timer stops.
             double t = step / 1024d;
-            double shift = travel * (1 - t);
-            int rows = (int)shift;
-            int fraction = (int)Math.Round((shift - rows) * 256);
+            int rows = shift >> 8, fraction = shift & 255;
             var first = t < .5 ? soft : middle;
             var second = t < .5 ? middle : clear;
             double mix = t < .5 ? t * 2 : t * 2 - 1;
             int opacity = (int)Math.Round((.34 + .66 * t) * 256);
             int b = (int)Math.Round(opacity * mix), a = opacity - b;
             int offset = Math.Min(rows * stride, first.Length);
-            Array.Clear(pixels, 0, offset);
-            for (int i = 0; i < first.Length - offset; i++)
-                pixels[i + offset] = (byte)((first[i] * a + second[i] * b + 128) >> 8);
-            // Interpolate between adjacent rows in-place, bottom to top. This
-            // avoids a fractional-pixel jump when the glyph settles on its baseline.
+            int length = first.Length - offset;
+            for (int i = 0; i < length; i++)
+                pixels[i] = (byte)((first[i + offset] * a + second[i + offset] * b + 128) >> 8);
+            Array.Clear(pixels, length, offset);
+            // Sample the row below for fractional upward travel, top to bottom.
             if (fraction != 0)
-                for (int i = first.Length - 1; i >= stride + offset; i--)
-                    pixels[i] = (byte)((pixels[i] * (256 - fraction) + pixels[i - stride] * fraction + 128) >> 8);
+                for (int i = 0; i < first.Length - stride; i++)
+                    pixels[i] = (byte)((pixels[i] * (256 - fraction) + pixels[i + stride] * fraction + 128) >> 8);
             bitmap.WritePixels(new Int32Rect(0, 0, bitmap.PixelWidth, bitmap.PixelHeight), pixels, stride, 0);
             return bitmap;
         }
@@ -226,7 +235,7 @@ sealed class MistStrip
     readonly BitmapSource wave;
     readonly byte[] scratch;
     readonly double size, inset;
-    const double Lift = .09;
+    public double LiftHeight => size * .10;
     public Rect Ink { get; }
     public MistStrip(string value, FormattedText text, Func<string, FormattedText> format, Cue[] cues,
                      double em, double pixelsPerDip, SolidColorBrush tint, Action<DrawingContext, Geometry> draw)
@@ -254,7 +263,7 @@ sealed class MistStrip
             if (!local.IsEmpty) local.Offset(-column / scale, 0);
             if (!b.IsEmpty)
             {
-                b.Offset(x - column / scale - inset, -inset + cue.Offset * em);
+                b.Offset(x - column / scale - inset, -inset);
                 ink.Union(b);
             }
             shapes.Children.Add(shape);
@@ -291,7 +300,7 @@ sealed class MistStrip
         {
             var cut = cuts[i];
             cells[i] = new(cut.x, cut.bounds, new Int32Rect(cut.left, 0, cut.width, height),
-                em * Lift, clear, middle, soft, halo);
+                LiftHeight, clear, middle, soft, halo);
         }
     }
 
@@ -339,6 +348,7 @@ sealed class MistStrip
     public void Paint(DrawingContext dc, Cue[] cues, double ms, double x, double top, double zoom, double dpi)
     {
         double Snap(double value) => Math.Round(value * dpi) / dpi;
+        double baseline = Snap(top - inset * zoom);
         // Draw all the light first so an expanding wave can't wash out adjacent strokes.
         // The trailing halo lingers after focus settles. Keep the outward wave subtle.
         if (double.IsFinite(ms))
@@ -351,7 +361,7 @@ sealed class MistStrip
                 if (b.IsEmpty) continue;
                 double u = cues[i].Progress(ms);
                 double left = Snap(x + (cell.X - inset) * zoom);
-                double y = Snap(top + (size * cues[i].Offset - inset) * zoom) + size * Lift * (1 - u) * zoom;
+                double y = baseline - LiftHeight * cues[i].Lift(ms) * zoom;
                 dc.PushOpacity(.68 * strength);
                 dc.DrawImage(cell.Halo, new Rect(left, y, cell.Halo.Width * zoom, cell.Halo.Height * zoom));
                 dc.Pop();
@@ -367,9 +377,8 @@ sealed class MistStrip
         for (int i = 0; i < cells.Length; i++)
         {
             var cell = cells[i];
-            var image = cell.At(cues[i].Progress(ms), scratch);
-            double y = top + (size * cues[i].Offset - inset) * zoom;
-            var rect = new Rect(Snap(x + (cell.X - inset) * zoom), Snap(y), image.Width * zoom, image.Height * zoom);
+            var image = cell.At(cues[i].Progress(ms), cues[i].Lift(ms), scratch);
+            var rect = new Rect(Snap(x + (cell.X - inset) * zoom), baseline, image.Width * zoom, image.Height * zoom);
             dc.DrawImage(image, rect);
         }
     }

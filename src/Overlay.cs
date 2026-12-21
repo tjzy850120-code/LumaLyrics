@@ -396,9 +396,9 @@ sealed class Subtitle(Preferences p) : FrameworkElement
         double previewScale = preview?.Strip == null ? 1 : .64;
         scrolling = main.Width > w - 44;
         double gap = p.Size * 1.18;
-        double top = main.Ink.Top - main.Height / 2;
+        double top = main.Ink.Top - main.Height / 2 - (main.Strip?.LiftHeight ?? 0);
         double bottom = preview == null ? main.Ink.Bottom - main.Height / 2 :
-            gap + (preview.Ink.Bottom - preview.Height / 2 + (preview.Strip == null ? 0 : p.Size * .09)) * previewScale;
+            gap + (preview.Ink.Bottom - preview.Height / 2) * previewScale;
         double y = Math.Clamp(h / 2 - (p.Next ? p.Size * .5 : 0) + biasY, 5 - top, Math.Max(5 - top, h - 5 - bottom));
         EffectiveY = y - h / 2 + (p.Next ? p.Size * .5 : 0);
         EffectiveX = scrolling ? biasX : Align(w, biasX, main.Width, main.Ink) - (w - main.Width) / 2;

@@ -65,15 +65,17 @@ static class Verify
                 var clock = new PlayClock(); clock.Set(1200, true, 1, 1000); clock.Set(null, false, 1, 2000);
                 var textOnly = new Line(1000, "月光落在安静的街道上");
                 var wave = Reveal.Sequence(textOnly, 5000);
-                Check(wave.Length == 10 && wave[0].Start == 1000 && Math.Abs(wave[^1].Finish - 3000) < .001, "uniform first half");
+                Check(wave.Length == 10 && wave[0].Start == 1000 && wave[^1].Finish == 4000, "uniform first three quarters");
                 Check(wave.Zip(wave.Skip(1), (a,b) => b.Start - a.Start).All(d => Math.Abs(d - (wave[1].Start-wave[0].Start)) < .001), "even spacing");
-                Check(wave.SequenceEqual(Reveal.Sequence(textOnly, 5000)) && wave.Select(g => g.Offset).Distinct().Count() > 1, "stable uneven baseline");
-                var contour = Reveal.Sequence(textOnly, 7000).Select(c => c.Offset);
-                Check(contour.SequenceEqual(wave.Select(c => c.Offset)), "retiming preserves preview contour");
-                var samples = Enumerable.Range(0, 64).Select(i => Reveal.Sequence(textOnly with { At = 1000 * i }, 70000)).ToArray();
-                Check(samples.All(row => row.All(c => Math.Abs(c.Offset) <= .11) &&
-                    row.Zip(row.Skip(1), (a,b) => Math.Abs(a.Offset - b.Offset)).Max() <= .120001), "bounded glyph heights and steps");
-                Check(samples.Average(row => row.Max(c => c.Offset) - row.Min(c => c.Offset)) > .14, "visible vertical variation");
+                Check(Reveal.Sequence(textOnly, 9000)[^1].Finish == 7000 &&
+                    Reveal.Sequence(textOnly, 70000)[^1].Finish == 7000, "six second cap from line start");
+                Check(Reveal.Sequence(new Line(500, "月"), 1500)[0].Finish == 1250 &&
+                    Reveal.Sequence(textOnly, 1000).All(c => c.Lift(1000) == 0 && c.Progress(1000) == 1), "short and zero length lines");
+                bool Solo(Cue[] seq, double ms, int index) =>
+                    seq.Select((c,i) => c.Lift(ms) == (i == index ? 1 : 0)).All(x => x);
+                Check(Enumerable.Range(0, 10).All(i => Solo(wave, 1150 + 300 * i, i)), "LRC lifts one glyph per beat");
+                Check(Solo(wave, double.NegativeInfinity, -1) && Solo(wave, double.PositiveInfinity, -1) &&
+                    Solo(wave, 4000, -1), "preview, outgoing and settled glyphs aligned");
                 int Moving(Cue[] sequence, double ms) => sequence.Count(c => c.Progress(ms) is > 0 and < 1);
                 Check(Moving(wave, 1920) == 3, "three concurrent LRC fades");
                 Check(Math.Abs(Reveal.Next(wave, 1920, 1) * 90 - 1000) < .001, "90 Hz active lyric cadence");
@@ -92,16 +94,22 @@ static class Verify
                         && line[3].Light.Strength(peak + 10) > level[3];
                 }
                 Check(Trail(run) && run[2].Light.Peak == 750, "YRC light follows unblended syllable timing");
-                Check(Trail(wave) && wave.All(c => c.Light.Strength(3000) == 0), "LRC trail ends with first half");
+                Check(Solo(run, 750, 2) && run[2].Lift(650) is > 0 and < 1 &&
+                    run[2].Lift(650) == run[2].Lift(850), "YRC smooth rise and return within a syllable");
+                var simultaneous = Reveal.Sequence(Sheet.Parse("[0,1200](0,900,0)风(300,900,0)吹", "test").Lines[0], 1200);
+                Check(Enumerable.Range(0, 1201).All(t => simultaneous.Count(c => c.Lift(t) > 0) <= 1), "one lift despite overlapping timestamps");
+                Check(Trail(wave) && wave.All(c => c.Light.Strength(4000) == 0), "LRC trail ends with last fade");
                 var multi = Reveal.Sequence(Sheet.Parse("[0,2000](0,1200,0)轻轻的风", "test").Lines[0], 2000);
                 Check(Moving(multi, 450) == 3 && multi[^1].Finish == 1200, "multi-character word overlap");
-                Check(Trail(multi), "four glyph light trail inside one timed word");
+                Check(Trail(multi) && Solo(multi, 450, 1), "four glyph light trail and single lift inside one timed word");
+                var held = Reveal.Sequence(Sheet.Parse("[0,10000](0,9500,0)风", "test").Lines[0], 10000);
+                Check(held[0].Finish == 9500 && Solo(held, 8000, 0), "real word duration is not capped");
                 var actual = Reveal.Sequence(Sheet.Parse("[500,4000](500,800,0)星光(2500,400,0)来(3100,300,0)临", "test").Lines[0], 4500);
                 Check(actual[0].Start == 500 && actual[1].Finish == 1300 && actual[2].Start == 2500 && actual[3].Start == 3100, "respect real word boundaries");
                 Check(Reveal.Next(actual, 1500, 1) == 1000 && Reveal.Next(actual, 1500, 2) == 500, "sleep during gaps");
-                Check(actual.All(c => c.Light.Strength(1500) == 0), "no light crosses a rest");
+                Check(actual.All(c => c.Light.Strength(1500) == 0 && c.Lift(1500) == 0), "no light or lift crosses a rest");
                 Check(Reveal.Sequence(new Line(0, "a\u0301 🎶字"), 2000).Length == 3, "graphemes and spaces");
-                Check(double.IsPositiveInfinity(Reveal.Next(wave, 3001, 1)) && wave.All(g => g.Progress(3001) == 1), "clear and idle second half");
+                Check(double.IsPositiveInfinity(Reveal.Next(wave, 4000, 1)) && wave.All(g => g.Progress(4000) == 1), "clear and idle final quarter");
                 var area = new System.Drawing.Rectangle(-1920, 0, 1920, 1040);
                 var left = Overlay.Fit(area, -2360, -80, 880, 112);
                 var right = Overlay.Fit(area, -440, 996, 880, 112);
@@ -270,11 +278,11 @@ static class Verify
                             Math.Abs(inner.Top + inner.Bottom - outer.Top - outer.Bottom) < .001,
                             $"nested and centered blur masks at {region.Em:F1} DIP, width {outer.Width:F1}");
                     }
-                    c.Update(new(second, false, 1, 3200, "测试", null));
+                    c.Update(new(second, false, 1, 4200, "测试", null));
                     await Task.Delay(70);
                     Capture(win, "mist-full");
                     Check(canvas.RenderedFog.Focus.Bounds.Width > earlyFog.Focus.Bounds.Width, "blur expands as glyphs appear");
-                    Check(canvas.Frame(textOnly, preview, 3200, 5000, 1) == 1800, "wake at next sentence");
+                    Check(canvas.Frame(textOnly, preview, 4200, 5000, 1) == 800, "wake at next sentence");
                     c.Update(new(second, false, 1, 1940, "测试", null));
                     await Task.Delay(80);
                     Capture(win, "mist-seek");
@@ -385,11 +393,11 @@ static class Verify
             }
             return (extent, peak, core);
         }
-        var early = Measure(450);
-        var late = Measure(720);
+        var early = Measure(675);
+        var late = Measure(1080);
         check(late.extent > early.extent + 4 && late.peak is > 0 and <= 24, "soft wave expands beyond glyph");
-        check(Measure(500).core is > 100 and < 205 && late.core > late.peak, "pale halo peaks above wave");
-        check(Measure(0).core == 0 && Measure(1000).core == 0 && Measure(double.NegativeInfinity).core == 0,
+        check(Measure(750).core is > 100 and < 205 && late.core > late.peak, "pale halo peaks above wave");
+        check(Measure(0).core == 0 && Measure(1500).core == 0 && Measure(double.NegativeInfinity).core == 0,
             "no light on preview or settled glyphs");
     }
     static async Task CheckClient(Action<bool, string> check)
