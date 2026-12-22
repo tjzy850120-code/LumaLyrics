@@ -8,7 +8,8 @@ using Status = Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPl
 namespace Luma;
 
 record MediaActions(bool Previous, bool Toggle, bool Next, int SeekLimit);
-record Snapshot(Track Song, bool Playing, double Rate, double? At, string Method, Session? Session, MediaActions? Actions = null);
+record Snapshot(Track Song, bool Playing, double Rate, double? At, string Method, Session? Session, MediaActions? Actions = null,
+    double? SampleTime = null);
 sealed class Player : IDisposable
 {
     Session? attached;
@@ -37,7 +38,13 @@ sealed class Player : IDisposable
             session.TimelinePropertiesChanged += OnTime;
         }
     }
-    public void Dispose() { Changed = null; Attach(null); }
+    public void Dispose() { Changed = null; Attach(null); direct.Dispose(); }
+    public const string DirectMethod = "网易云直读";
+    readonly CloudClock direct = new();
+    CloudTimeline? timelineGuard;
+    int directDuration;
+    bool wasDirect;
+    public volatile bool DirectEnabled = true;
     Manager? manager;
     string? key;
     long lastStamp, lastMove, lastUi;
@@ -47,8 +54,8 @@ sealed class Player : IDisposable
     BarClock barClock = new();
     Task<PlaybackBar.Reading?>? reading;
     volatile TrackDuration? matched;
-    record TrackDuration(string Key, int Ms);
-    public void SetDuration(string trackKey, int ms) => matched = new(trackKey, ms);
+    record TrackDuration(string Key, int Ms, long Id);
+    public void SetDuration(string trackKey, int ms, long id = 0) => matched = new(trackKey, ms, id);
     bool? interfacePlaying;
     long? lastSample;
     nint window;
@@ -140,9 +147,9 @@ sealed class Player : IDisposable
                     && !(playing && pos == 0 && lastPosition == 0 && now - lastMove > 3500 && age < 2000))
                 {
                     method = "系统同步";
-                    if (pos != lastPosition || wasPlaying != playing || lastStamp != stamp.Ticks)
+                    if (wasDirect || pos != lastPosition || wasPlaying != playing || lastStamp != stamp.Ticks)
                     {
-                        if (pos != lastPosition || wasPlaying != playing || !playing)
+                        if (wasDirect || pos != lastPosition || wasPlaying != playing || !playing)
                             at = pos + (playing && age >= 0 && age < Math.Max(600000, duration) ? age * speed : 0);
                         lastStamp = stamp.Ticks;
                     }
@@ -153,10 +160,36 @@ sealed class Player : IDisposable
         }
         nint hwnd = 0;
         if (track == null && (session != null || cloudOpen || manager == null)) (track, hwnd) = FromTitle();
+        if (timelineGuard != null && (track is not { Cloud: true } || !DirectEnabled))
+        {
+            direct.Detach();
+            timelineGuard = null;
+        }
         if (track == null) { key = null; return null; }
         if (key != track.Key) Reset(track.Key, now);
+        wasDirect = false;
+        if (track.Cloud && DirectEnabled)
+        {
+            var match = matched;
+            if (match?.Key != track.Key) match = null;
+            var candidate = track.Duration <= 0 && match is { Ms: > 0 } ? track with { Duration = match.Ms } : track;
+            timelineGuard ??= new();
+            if (direct.Read() is { } live && DirectEnabled &&
+                timelineGuard.Accept(live, candidate, match?.Id ?? 0, PlayClock.Milliseconds, out var duplicate))
+            {
+                // Force a fresh anchor from either fallback after losing direct sync.
+                wasDirect = true;
+                directDuration = (int)Math.Round(live.Duration);
+                interfacePlaying = live.Playing;
+                if (lastSample != null) { lastSample = null; barClock = new(); lastUi = 0; }
+                return new(track with { Duration = directDuration }, live.Playing, speed,
+                    duplicate ? null : live.At, DirectMethod, session, actions, live.Tick);
+            }
+        }
         if (track.Cloud && method == "本地估时")
         {
+            if (track.Duration <= 0 && directDuration > 0)
+                track = track with { Duration = directDuration };
             if (track.Duration <= 0 && matched is { } known && known.Key == track.Key)
                 track = track with { Duration = known.Ms };
             // The accessibility call is isolated from the UI and never overlaps a previous read,
@@ -200,6 +233,7 @@ sealed class Player : IDisposable
     }
     void Reset(string id, long now)
     {
+        directDuration = 0; wasDirect = false;
         key = id; lastPosition = null; lastStamp = 0; lastMove = now; wasPlaying = null;
         barClock = new(); interfacePlaying = null; lastUi = 0; lastSample = null;
     }

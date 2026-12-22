@@ -51,6 +51,8 @@ partial class PanelWindow : Window
         Bind(OutlineBox, p.Outline, v => p.Outline = v);
         Bind(ShadowBox, p.Shadow, v => p.Shadow = v);
         Bind(BackdropBox, p.Backdrop, v => p.Backdrop = v);
+        Bind(DirectBox, p.DirectClock, app.SetDirectClock);
+        Bind(WordsBox, p.SupplementWords, app.SetSupplementWords);
         try { StartupBox.IsChecked = Registry.CurrentUser.OpenSubKey(RunPath)?.GetValue(Startup) != null; } catch { StartupBox.IsEnabled = false; }
         StartupBox.Click += (_, _) =>
         {

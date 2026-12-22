@@ -43,6 +43,7 @@ sealed class Controller : IDisposable
     Forms.NotifyIcon? tray;
     CancellationTokenSource pending = new();
     Sheet? sheet;
+    Entry? original;
     int staticIndex;
     Line? title;
     bool playing, disposed, polling, pollAgain;
@@ -57,6 +58,7 @@ sealed class Controller : IDisposable
     public int Offset => Track == null ? 0 : p.Offsets.GetValueOrDefault(Track.Key);
     public Controller()
     {
+        player.DirectEnabled = p.DirectClock;
         panel = new(this, p);
         overlay = new(p, () => { panel.UpdateSize(); Dirty(); });
         panel.Closing += CloseToTray;
@@ -100,6 +102,23 @@ sealed class Controller : IDisposable
         Redraw();
     }
     public void Style() { overlay.RefreshStyle(); State(); Dirty(); }
+    public void SetDirectClock(bool enabled)
+    {
+        player.DirectEnabled = p.DirectClock = enabled;
+        if (poll.IsEnabled) OnPlayerChanged();
+    }
+    public void SetSupplementWords(bool enabled)
+    {
+        p.SupplementWords = enabled;
+        if (Track is not { Cloud: true } song || original is not { } value ||
+            !WordUpgrade.Eligible(song, value)) return;
+        if (enabled) _ = Supplement(song, value, pending.Token);
+        else
+        {
+            CancelSupplement();
+            if (sheet != value.Lyrics) Apply(song, value, false);
+        }
+    }
     public void Reset() { overlay.Place(true); Dirty(); }
     void Dirty() { save.Stop(); save.Start(); }
     void Save()
@@ -115,9 +134,13 @@ sealed class Controller : IDisposable
     }
     public void Align(int ms)
     {
-        clock.Set(ms, playing, speed);
+        bool direct = latest?.Method == Player.DirectMethod;
+        if (direct) clock.AlignDirect(ms);
+        else clock.Set(ms, playing, speed);
         sync = "手动对齐";
-        panel.Detail.Text = "已校准歌词时钟。播放器报告新进度时会自动同步。";
+        panel.Detail.Text = direct ? "已校准歌词时钟。大幅跳转、切歌或切换同步方式后恢复自动对齐。" :
+            "已校准歌词时钟。播放器报告新进度时会自动同步。";
+        ShowStatus();
         Redraw();
     }
     public void AlignLine(int index)
@@ -164,7 +187,7 @@ sealed class Controller : IDisposable
         try
         {
             var snapshot = await Task.Run(player.Poll);
-            if (!disposed) Update(snapshot);
+            if (!disposed && (player.DirectEnabled || snapshot?.Method != Player.DirectMethod)) Update(snapshot);
         }
         catch { if (!disposed) Update(null); }
         finally
@@ -177,10 +200,12 @@ sealed class Controller : IDisposable
     {
         if (s == null && Track != null && ++misses < 3) return;
         if (s != null) misses = 0;
+        bool wasDirect = latest?.Method == Player.DirectMethod;
         latest = s;
         poll.Interval = TimeSpan.FromMilliseconds(s switch
         {
             null => 2200,
+            { Method: Player.DirectMethod } => s.Playing ? 233 : 1000,
             { Session: null } or { Method: "界面同步" } => 900,
             { Song.Cloud: true, Method: "本地估时" } => 1200,
             { Playing: true } when panel.IsVisible && panel.Timing.IsChecked == true && panel.WindowState != WindowState.Minimized => 1000,
@@ -193,7 +218,8 @@ sealed class Controller : IDisposable
             Track = s?.Song;
             changedAt = pausedAt = Environment.TickCount64;
             pending.Cancel(); pending.Dispose(); pending = new();
-            sheet = null; sync = ""; source = "";
+            CancelSupplement();
+            original = null; sheet = null; sync = ""; source = "";
             title = Track == null ? null : new Line(0, Track.Title);
             panel.SongChanged(Track);
             if (s != null)
@@ -210,10 +236,21 @@ sealed class Controller : IDisposable
             return;
         }
         Track = s.Song;
+        bool aligned = sync == "手动对齐";
         if (playing && !s.Playing) pausedAt = Environment.TickCount64;
         playing = s.Playing; speed = s.Rate;
-        clock.Set(s.At ?? (changed ? 0d : null), playing, speed);
-        if (sync != "手动对齐" || s.At != null) sync = s.Method;
+        if (s.SampleTime is double stamp && s.Method == Player.DirectMethod)
+        {
+            clock.Follow(s.At, playing, speed, stamp, wasDirect && !changed);
+            sync = clock.ManuallyAligned ? "手动对齐" : s.Method;
+        }
+        else
+        {
+            clock.Set(s.At ?? (changed ? 0d : null), playing, speed);
+            if (wasDirect || sync != "手动对齐" || s.At != null) sync = s.Method;
+        }
+        if (aligned && sync != "手动对齐" && panel.Detail.Text.StartsWith("已校准歌词时钟"))
+            panel.Detail.Text = "已恢复自动对齐。";
         ShowStatus();
         if (s.Actions is { } caps)
         {
@@ -241,8 +278,10 @@ sealed class Controller : IDisposable
     {
         if (Track == null) return;
         var app = Track.Cloud ? "网易云音乐" : Track.Source.Split('!')[0];
-        string state = !playing ? "已暂停" : sheet is { Timed: false } ? "播放中" : sync;
+        string state = !playing ? (sync == Player.DirectMethod ? "已暂停 · " + sync : "已暂停")
+            : sheet is { Timed: false } ? "播放中" : sync;
         panel.Info.Text = $"●  {app} · {state}{source}";
+        panel.Info.ToolTip = $"进度来源 · {latest?.Method}{source}";
     }
     public void SelectStatic(int index)
     {
@@ -266,7 +305,12 @@ sealed class Controller : IDisposable
             await Task.Run(() => Catalog.Resolve(song, token, value => panel.Dispatcher.InvokeAsync(() =>
             {
                 if (token.IsCancellationRequested || Track?.Key != song.Key) return;
-                if (value != null) Apply(song, value, false);
+                if (value != null)
+                {
+                    Apply(song, value, false);
+                    if (poll.IsEnabled && p.SupplementWords && WordUpgrade.Eligible(song, value))
+                        _ = Supplement(song, value, token);
+                }
                 else MissingLyrics("未找到歌词，可重新匹配或导入本地文件。");
             }).Task), token);
         }
@@ -275,8 +319,32 @@ sealed class Controller : IDisposable
             if (!token.IsCancellationRequested) MissingLyrics("歌词服务暂时不可用，请检查网络或导入本地文件。");
         }
     }
+    CancellationTokenSource? supplement;
+    void CancelSupplement()
+    {
+        supplement?.Cancel();
+        supplement = null;
+    }
+    async Task Supplement(Track song, Entry value, CancellationToken token)
+    {
+        CancelSupplement();
+        using var request = CancellationTokenSource.CreateLinkedTokenSource(token);
+        supplement = request;
+        var ct = request.Token;
+        try
+        {
+            var words = await Task.Run(() => WordUpgrade.Find(song, value, ct), ct);
+            if (words == null || ct.IsCancellationRequested || disposed || !p.SupplementWords ||
+                Track?.Key != song.Key || !ReferenceEquals(original, value)) return;
+            Apply(song, value with { Lyrics = words }, false, true);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { /* The original lyrics remain usable. */ }
+        finally { if (supplement == request) supplement = null; }
+    }
     void MissingLyrics(string message)
     {
+        CancelSupplement();
+        original = null;
         // An exact match can invalidate a provisional result after it was displayed.
         if (sheet != null)
         {
@@ -288,18 +356,19 @@ sealed class Controller : IDisposable
         }
         panel.Detail.Text = message;
     }
-    public void Apply(Track song, Entry value, bool manual = true)
+    public void Apply(Track song, Entry value, bool manual = true, bool supplemented = false)
     {
         if (Track?.Key != song.Key) return;
         if (manual) { pending.Cancel(); pending.Dispose(); pending = new(); value = value with { Manual = true }; }
+        if (!supplemented) { CancelSupplement(); original = value; }
         sheet = value.Lyrics; source = " · " + (song.Cloud ? sheet.Origin.Replace("网易云 · ", "") : sheet.Origin);
         staticIndex = 0;
         ShowStatus();
-        bool saved = Preferences.Write(Catalog.Cache(song, value), value);
-        if (song.Cloud && song.Duration <= 0)
+        bool saved = supplemented || Preferences.Write(Catalog.Cache(song, value), value);
+        if (song.Cloud)
         {
-            if (value.Duration > 0) player.SetDuration(song.Key, value.Duration);
-            else if (sheet.Timed) _ = FillDuration(song, value, pending.Token);
+            player.SetDuration(song.Key, value.Duration > 0 ? value.Duration : song.Duration, value.Manual ? 0 : value.ClientId);
+            if (song.Duration <= 0 && value.Duration <= 0 && sheet.Timed) _ = FillDuration(song, value, pending.Token);
         }
         panel.SyncTools.Visibility = sheet.Timed ? Visibility.Visible : Visibility.Collapsed;
         panel.StaticText.Visibility = sheet.Timed ? Visibility.Collapsed : Visibility.Visible;
@@ -307,7 +376,8 @@ sealed class Controller : IDisposable
         if (!sheet.Timed && sheet.Lines.Length > 0) panel.StaticText.SelectedIndex = 0;
         panel.LinePicker.ItemsSource = sheet.Timed ? sheet.Lines.Select(l => $"{Math.Max(0, l.At) / 60000:00}:{Math.Max(0, l.At) / 1000 % 60:00}  {l.Text}").ToArray() : null;
         panel.LinePicker.IsEnabled = sheet.Timed;
-        panel.Detail.Text = sheet.Origin + (saved ? "" : " · 未能写入缓存") +
+        panel.Detail.Text = supplemented ? $"已用{sheet.Origin.Split(" · ")[0]}补全逐字时间，保留网易云原词。" :
+            sheet.Origin + (saved ? "" : " · 未能写入缓存") +
             (sheet.Timed ? "。可选择正在唱的那句对齐，仅影响歌词时钟。" :
              sheet.Lines.Length > 1 ? "。选中一行即可在桌面显示。" : "。没有可滚动的时间轴。");
         if (!string.IsNullOrEmpty(value.Cover) && panel.Artwork.ImageSource == null)
@@ -322,7 +392,7 @@ sealed class Controller : IDisposable
             int duration = await Catalog.LookupDuration(song, token);
             if (duration <= 0 || token.IsCancellationRequested || Track?.Key != song.Key || sheet != value.Lyrics) return;
             Preferences.Write(Catalog.Cache(song, value), value with { Duration = duration });
-            player.SetDuration(song.Key, duration);
+            player.SetDuration(song.Key, duration, value.Manual ? 0 : value.ClientId);
         }
         catch { /* Continue estimating locally if the duration is unavailable. */ }
     }
@@ -376,6 +446,7 @@ sealed class Controller : IDisposable
         SystemEvents.DisplaySettingsChanged -= DisplayChanged;
         SystemEvents.UserPreferenceChanged -= PreferencesChanged;
         pending.Cancel(); pending.Dispose();
+        CancelSupplement();
         player.Dispose(); poll.Stop(); frame.Dispose(); Save();
         if (tray != null) { tray.Visible = false; tray.Icon?.Dispose(); tray.ContextMenuStrip?.Dispose(); tray.Dispose(); }
         overlay.Close(); panel.Close();

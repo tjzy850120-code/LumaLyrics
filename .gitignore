@@ -6,7 +6,7 @@ dist/
 *.user
 *.zip
 backup/
-HANDOFF.md
+/HANDOFF.md
 /reports/*
 !/reports/preview.png
 !/reports/lift-active.png

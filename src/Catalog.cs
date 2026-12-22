@@ -19,7 +19,7 @@ static class Catalog
     static JsonElement Prop(this JsonElement el, string name) =>
         el.ValueKind == JsonValueKind.Object && el.TryGetProperty(name, out var p) ? p : default;
     static string Field(this JsonElement el, string name) => el.Prop(name).ToString();
-    static async Task<JsonElement> Json(string url, CancellationToken token)
+    internal static async Task<JsonElement> Json(string url, CancellationToken token)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         if (request.RequestUri!.Host == "music.163.com") request.Headers.Referrer = new("https://music.163.com/");

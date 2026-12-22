@@ -27,6 +27,8 @@ sealed class Preferences
     public bool Outline { get; set; } = true;
     public bool Shadow { get; set; } = true;
     public bool Backdrop { get; set; } = true;
+    public bool DirectClock { get; set; } = true;
+    public bool SupplementWords { get; set; } = true;
     public bool Animate { get; set; } = true;
     public int? X { get; set; }
     public int? Y { get; set; }
@@ -203,13 +205,38 @@ sealed class PlayClock
         (1000d / System.Diagnostics.Stopwatch.Frequency);
     double tick;
     double anchor, rate;
+    double? directAdjustment;
+    public bool ManuallyAligned => directAdjustment.HasValue;
     public double Now => Position(Milliseconds);
     public double Position(double t) => Math.Max(0, anchor + (t - tick) * rate);
     public void Set(double? at, bool playing, double speed = 1, double? now = null)
     {
+        directAdjustment = null;
         double t = now ?? Milliseconds;
         anchor = at ?? Position(t);
         rate = playing ? speed : 0;
         tick = t;
+    }
+    public void AlignDirect(double ms, double? now = null)
+    {
+        var t = now ?? Milliseconds;
+        directAdjustment = (directAdjustment ?? 0) + ms - Position(t);
+        anchor = ms;
+        tick = t;
+    }
+
+    public void Follow(double? at, bool playing, double speed, double sampledAt, bool continuous)
+    {
+        // Keep a temporary manual alignment across ordinary polls, until a seek or source change.
+        double predicted = Position(sampledAt);
+        if (!continuous || at.HasValue && Math.Abs(at.Value + (directAdjustment ?? 0) - predicted) > 800)
+            directAdjustment = null;
+        double target = at.HasValue ? at.Value + (directAdjustment ?? 0) : predicted;
+        // A small quantization error shouldn't move a glyph backwards on every sample.
+        double nextRate = playing ? speed : 0;
+        if (continuous && playing && rate == nextRate && Math.Abs(target - predicted) < 32) return;
+        anchor = target;
+        rate = nextRate;
+        tick = sampledAt;
     }
 }

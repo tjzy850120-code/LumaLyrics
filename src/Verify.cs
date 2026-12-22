@@ -25,6 +25,44 @@ static class Verify
         {
             try
             {
+                if (folder.EndsWith("-words"))
+                {
+                    await CheckLiveWords(log);
+                    app.Shutdown(0);
+                    return;
+                }
+                if (folder.EndsWith("-clock"))
+                {
+                    using var probe = new Player();
+                    int valid = 0;
+                    bool fallback = false, restored = false;
+                    for (int i = 0; i < 12; i++)
+                    {
+                        probe.DirectEnabled = i != 9;
+                        var snapshot = await Task.Run(probe.Poll);
+                        if (snapshot == null) { log.WriteLine("no session"); break; }
+                        log.WriteLine($"{snapshot.Method} playing={snapshot.Playing} at={snapshot.At:F1} duration={snapshot.Song.Duration}");
+                        if (!probe.DirectEnabled && snapshot.Method != Player.DirectMethod) fallback = true;
+                        if (snapshot.Method == Player.DirectMethod)
+                        {
+                            if (fallback && snapshot.At.HasValue) restored = true;
+                            Check(probe.DirectEnabled && snapshot.Song.Cloud, "direct source enabled");
+                            valid++;
+                            if (valid == 1)
+                            {
+                                var match = await Task.Run(() => ClientLyrics.Identify(ClientLyrics.Root, snapshot.Song));
+                                log.WriteLine($"local match={match != null}");
+                                if (match != null) probe.SetDuration(snapshot.Song.Key, match.Duration, match.Id);
+                            }
+                        }
+                        await Task.Delay(233);
+                    }
+                    Check(valid >= 2, "live CloudMusic clock");
+                    Check(fallback && restored, "live fallback and reattach");
+                    log.WriteLine("DONE");
+                    app.Shutdown(0);
+                    return;
+                }
                 if (folder.EndsWith("-fps"))
                 {
                     await CheckCadence(log);
@@ -134,6 +172,8 @@ static class Verify
                 Check(SampleBar(.4, 8000) == null && SampleBar(0, 9000) == 0, "bar restart");
                 Check(SampleBar(0, 12000) == null, "frozen bar does not rewind playback");
                 Check(bar.Correct(new(.5, 900, null, 0), 200000, true, 1, 10000) == null, "ignore stale bar read");
+                CheckDirectClock(Check);
+                await CheckWordUpgrade(Check);
                 Check(System.Text.Json.JsonSerializer.Deserialize<Entry>("{\"Lyrics\":null,\"Cover\":\"\"}")?.Duration == 0,
                     "cache without duration");
                 await CheckClient(Check);
@@ -164,6 +204,16 @@ static class Verify
                 if (!folder.EndsWith("probe")) using (var c = new Controller())
                 {
                     c.Open(); await Task.Delay(550);
+                    void ToggleDirect(bool value)
+                    {
+                        c.panel.DirectBox.IsChecked = value;
+                        c.panel.DirectBox.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+                    }
+                    Check(c.panel.DirectBox.IsChecked == true, "direct sync enabled by default");
+                    ToggleDirect(false);
+                    await Task.Delay(450);
+                    Check(!Preferences.Load().DirectClock, "direct sync opt-out saved");
+                    ToggleDirect(true);
                     var win = c.overlay;
                     var h = new WindowInteropHelper(win).Handle;
                     var pos = win.PointToScreen(new Point(win.ActualWidth / 2, win.ActualHeight / 2));
@@ -216,7 +266,37 @@ static class Verify
                     Check(c.panel.Song.Text == second.Title && c.panel.LinePicker.Items.Count == 3, "switch and cache hit");
                     c.panel.LinePicker.SelectedIndex = 1;
                     Check(c.panel.Detail.Text.Contains("校准"), "align by line");
+                    c.Update(new(second, true, 1, 1650, Player.DirectMethod, null, new(true, true, true, 200000), PlayClock.Milliseconds));
+                    Check(c.panel.Info.Text.Contains(Player.DirectMethod), "direct status in panel");
+                    Check(c.panel.Detail.Text.Contains("恢复自动"), "direct clears obsolete alignment hint");
                     c.panel.Timing.IsChecked = true; await Task.Delay(100); Capture(c.panel, "timing");
+                    c.Update(new(second, true, 1, 2250, "界面同步", null));
+                    Check(c.panel.Info.Text.Contains("界面同步"), "fallback status in panel");
+                    void ToggleWords(bool enabled)
+                    {
+                        c.panel.WordsBox.IsChecked = enabled;
+                        c.panel.WordsBox.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+                    }
+                    Check(c.panel.WordsBox.IsChecked == true, "word supplement enabled by default");
+                    ToggleWords(false);
+                    var original = new Entry(Sheet.Parse("[00:01]月光\n[00:05]星辰", "网易云客户端 · 逐行"), "", 200000, 232);
+                    var parts = Sheet.Parse("[1100,400](1100,200,0)月(1300,200,0)光\n[5000,500](5000,200,0)星(5200,300,0)辰", "QQ 音乐 · 逐字");
+                    c.Apply(second, original, false);
+                    await WordUpgrade.Find(second, original, default, (_,_) => Task.FromResult<Sheet?>(parts), (_,_) => Task.FromResult<Sheet?>(null));
+                    ToggleWords(true);
+                    await Task.Delay(400);
+                    Check(c.panel.Info.Text.Contains("QQ 音乐 · 逐字") && c.panel.LinePicker.Items.Count == 2, "toggle applies cached word source");
+                    Capture(c.panel, "word-source");
+                    ToggleWords(false);
+                    await Task.Delay(450);
+                    Check(c.panel.Info.Text.Contains("网易云客户端 · 逐行") && !Preferences.Load().SupplementWords,
+                        "disable supplement restores native and persists");
+                    Check(Preferences.Read<Entry>(Catalog.Cache(second, original))?.Lyrics.Lines.All(l => l.Parts.Length == 0) == true,
+                        "source cache never overwritten by upgrade");
+                    ToggleWords(true);
+                    c.Apply(second, new Entry(test, ""));
+                    await Task.Delay(100);
+                    Check(!c.panel.Info.Text.Contains("QQ 音乐"), "manual choice cancels late word upgrade");
                     c.panel.Other.IsChecked = true; await Task.Delay(100); Capture(c.panel, "general");
                     var fixedWord = Sheet.Parse("[0,5000](0,800,0)微(800,800,0)光(1600,800,0)歌(2400,800,0)词", "test");
                     var phrase = fixedWord.Lines[0];
@@ -328,7 +408,7 @@ static class Verify
                     Check(c.panel.LinePicker.Items.Count == 3 && c.panel.LinePicker.IsEnabled, "restore timed controls");
                 }
                 if (folder.EndsWith("-ui")) { log.WriteLine("DONE"); app.Shutdown(0); return; }
-                var player = new Player();
+                using var player = new Player();
                 for (int i = 0; i < (folder.EndsWith("probe") ? 100 : 6); i++)
                 {
                     var s = await Task.Run(player.Poll);
@@ -359,6 +439,141 @@ static class Verify
             catch (Exception e) { log.WriteLine(e); app.Shutdown(1); }
         };
         return app.Run();
+    }
+    static async Task CheckWordUpgrade(Action<bool, string> check)
+    {
+        var song = new Track("词源测试", "甲", "", 180000, "cloudmusic.exe");
+        var native = new Entry(Sheet.Parse("[00:00]作曲：甲\n[00:01]月光，落下\n[00:05]星辰", "网易云客户端 · 逐行"),
+            "", song.Duration, 987);
+        var qq = WordSources.Parse("[1200,500]月(1200,250)光(1450,250)\n[2100,300]落(2100,150)下(2250,150)\n[5200,400]星(5200,110)辰(5310,290)", false)!;
+        var kg = WordSources.Parse("[1200,500]<0,250,0>月<250,250,0>光\n[2100,300]<0,150,0>落<150,150,0>下\n[5200,400]<0,110,0>星<110,290,0>辰", true)!;
+        check(qq.Lines[2].Parts[1].At == 5310 && kg.Lines[2].Parts[1].At == 5310, "QRC absolute and KRC relative timing");
+        check(WordSources.Matches(song, song.Title, "甲 / 乙", 181000) &&
+            !WordSources.Matches(song, song.Title, "甲乙", 181000) &&
+            !WordSources.Matches(song, song.Title + " (Live)", "甲", 180000) &&
+            !WordSources.Matches(song, song.Title, "甲", 182100), "supplement verifies artist, version and duration");
+        check(!WordUpgrade.Eligible(song, native with { Manual = true }) &&
+            !WordUpgrade.Eligible(song, native with { Lyrics = qq with { Origin = "网易云 · 逐字" } }) &&
+            !WordUpgrade.Eligible(song, native with { Lyrics = native.Lyrics with { Origin = "本地歌词" } }) &&
+            !WordUpgrade.Eligible(song, native with { Lyrics = native.Lyrics with { Instrumental = true } }) &&
+            !WordUpgrade.Eligible(song, native with { Lyrics = native.Lyrics with { Static = true } }) &&
+            !WordUpgrade.Eligible(song with { Source = "other" }, native), "supplement eligibility exclusions");
+        Sheet? Merge(Sheet source) => WordUpgrade.Merge(song, native.Lyrics, source);
+        var result = Merge(qq)!;
+        check(result.Lines.Select(l => l.Text).SequenceEqual(native.Lyrics.Lines.Select(l => l.Text)) &&
+            result.Lines[0].Parts.Length == 0 && result.Lines[1].Parts[2].Index == 3 &&
+            result.Lines[1].Parts[2].At == 2100 && result.Lines[2].At == 5200, "different segmentation preserves native credits, punctuation and syllables");
+        check(Merge(qq with { Lines = [qq.Lines[0], qq.Lines[1], qq.Lines[2] with { Text = "星光" }] }) == null &&
+            Merge(qq with { Lines = qq.Lines[..2] }) == null, "reject altered or truncated text");
+        check(Merge(qq with { Lines = [qq.Lines[0], qq.Lines[1], new(7800, "星辰", [new(7800,200,0,1), new(8000,200,1,1)])] }) == null,
+            "reject mismatched vocal anchors");
+        check(Merge(qq with { Lines = [qq.Lines[0], qq.Lines[1], new(5200, "星辰", [new(5200,100,0,1), new(5100,100,1,1)])] }) == null,
+            "reject reversed word times");
+        int calls = 0;
+        Task<Sheet?> Miss(Track _, CancellationToken ct) { calls++; return Task.FromResult<Sheet?>(null); }
+        Task<Sheet?> Fetch(Track _, CancellationToken ct) { calls++; return Task.FromResult<Sheet?>(kg); }
+        Task<Sheet?> Fail(Track _, CancellationToken ct) => Task.FromException<Sheet?>(new IOException());
+        Preferences.Write(WordUpgrade.Cache(song), new { ClientId = -1 });
+        check(await WordUpgrade.Find(song, native, default, Fail, Miss) == null, "source errors retain line lyrics");
+        check((await WordUpgrade.Find(song, native, default, Fail, Fetch))?.Origin == kg.Origin, "Kugou upgrade after QQ failure");
+        calls = 0;
+        check((await WordUpgrade.Find(song, native, default, Miss, Miss))?.Origin == kg.Origin && calls == 0,
+            "offline upgrade cache avoids requests");
+        check(await WordUpgrade.Find(song, native with { ClientId = 989 }, default, Miss, Miss) == null && calls == 2,
+            "cache bound to verified client ID");
+        check(await WordUpgrade.Find(song, native with { Lyrics = Sheet.Parse("[00:01]歌词已变\n[00:05]星辰", native.Lyrics.Origin) },
+            default, Miss, Miss) == null, "recheck text on cache hit");
+        using var stop = new CancellationTokenSource();
+        var gate = new TaskCompletionSource<Sheet?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var late = WordUpgrade.Find(song, native with { ClientId = 991 }, stop.Token, (_,_) => gate.Task, Fetch);
+        stop.Cancel();
+        try { await late; check(false, "cancellation"); }
+        catch (OperationCanceledException) { check(true, "superseded song cannot publish or cache"); }
+        gate.SetResult(qq);
+    }
+    static async Task CheckLiveWords(TextWriter log)
+    {
+        var song = new Track("小胡同", "郑润泽", "", 276588, "cloudmusic.exe");
+        using var limit = new CancellationTokenSource(15000);
+        var native = await Catalog.Download(new Candidate(1926623288, song.Title, song.Artist, "", song.Duration, ""), limit.Token);
+        if (native == null || !WordUpgrade.Eligible(song, native))
+            throw new Exception("Expected line-only original fixture");
+        void Report(string name, Sheet? sheet)
+        {
+            log.WriteLine($"{name}: {sheet?.Lines.Length} lines, {sheet?.Lines.Sum(l => l.Parts.Length)} words");
+            if (sheet != null && name != "native")
+            {
+                var merged = WordUpgrade.Merge(song, native.Lyrics, sheet);
+                log.WriteLine($"{name} upgraded lines={merged?.Lines.Count(l => l.Parts.Length > 0)}");
+            }
+        }
+        Report("native", native.Lyrics);
+        async Task<Sheet?> Test(string name, WordUpgrade.Source fetch, CancellationToken ct)
+        {
+            try
+            {
+                var raw = await fetch(song, ct);
+                Report(name, raw);
+                return raw;
+            }
+            catch (Exception e) { log.WriteLine(name + " " + e.GetType().Name); return null; }
+        }
+        Preferences.Write(WordUpgrade.Cache(song), new { ClientId = -1 });
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        var result = await WordUpgrade.Find(song, native, limit.Token,
+            (_, ct) => Test("qq", WordSources.FromQQ, ct), (_, ct) => Test("kg", WordSources.FromKugou, ct));
+        if (result == null || !result.Lines.Select(l => l.Text).SequenceEqual(native.Lyrics.Lines.Select(l => l.Text)) ||
+            result.Lines.Count(l => l.Parts.Length > 0) < 40) throw new Exception("No verified lyric upgrade");
+        log.WriteLine($"PASS {result.Origin} lines={result.Lines.Count(l => l.Parts.Length > 0)} elapsed={timer.ElapsedMilliseconds}ms");
+        Task<Sheet?> Offline(Track _, CancellationToken ct) => Task.FromResult<Sheet?>(null);
+        var cached = await WordUpgrade.Find(song, native, limit.Token, Offline, Offline);
+        if (cached?.Origin != result.Origin) throw new Exception("No offline match");
+        log.WriteLine("PASS offline replay");
+        log.WriteLine("DONE");
+    }
+    static void CheckDirectClock(Action<bool, string> check)
+    {
+        var song = new Track("A", "B", "", 200000, "cloudmusic.exe");
+        var live = new CloudSample(123, 20000, 200000, true, 1000);
+        var guard = new CloudTimeline();
+        bool Valid(CloudSample s, long id = 0) => guard.Accept(s, song, id, s.Tick, out _);
+        check(!guard.Accept(live, song with { Source = "other" }, 0, 1000, out _), "direct NetEase only");
+        check(!Valid(live with { At = double.NaN }) && !Valid(live with { Duration = double.PositiveInfinity })
+            && !Valid(live with { At = -1 }) && !Valid(live with { At = 200001 })
+            && !Valid(live with { Duration = 0 }), "direct invalid times rejected");
+        check(!Valid(live, 456) && !Valid(live with { Id = 0 }) && !Valid(live with { Duration = 203000 }),
+            "direct reject ID or duration mismatch");
+        check(!guard.Accept(live, song, 123, 1550, out _), "direct reject late sample");
+        check(Valid(live, 123), "direct mid-song");
+        check(guard.Accept(live with { Tick = 1240 }, song, 123, 1240, out var duplicate) && duplicate,
+            "direct duplicate does not rewind");
+        check(!Valid(live with { Tick = 2100 }), "direct frozen while playing falls back");
+        check(Valid(live with { Tick = 2300, Playing = false }) &&
+            Valid(live with { Tick = 4400, Playing = false }), "direct paused clock remains valid");
+        check(!Valid(live with { Id = 234 }), "direct ignore new ID with stale metadata");
+        var next = new Track("C", "B", "", 0, "cloudmusic.exe");
+        check(!guard.Accept(live, next, 0, 1000, out _) &&
+            guard.Accept(live with { Id = 234, At = 0 }, next, 0, 1000, out _), "direct reject previous song after switch");
+        var clock = new PlayClock();
+        clock.Follow(20000, true, 1, 1000, false);
+        check(clock.Position(1080) == 20080, "direct compensate delivery delay");
+        clock.Follow(20220, true, 1, 1233, true);
+        check(clock.Position(1300) == 20300, "direct suppress minor jitter");
+        clock.Follow(20600, true, 1.5, 1400, true);
+        check(clock.Position(1600) == 20900, "direct sub-second correction and rate");
+        clock.Follow(90100, false, 1, 1800, true);
+        check(clock.Position(3300) == 90100, "direct paused seek");
+        clock.Follow(8000, true, 1, 3400, true);
+        check(clock.Position(3500) == 8100, "direct backward seek and resume");
+        clock.AlignDirect(9500, 3500);
+        clock.Follow(8350, true, 1, 3750, true);
+        check(clock.ManuallyAligned && clock.Position(3750) == 9750, "direct manual alignment survives polling");
+        clock.Follow(35000, true, 1, 4000, true);
+        check(!clock.ManuallyAligned && clock.Position(4100) == 35100, "direct seek clears manual correction");
+        clock.Set(null, true, 1, 4200);
+        check(clock.Position(4400) == 35400, "direct to local fallback preserves clock");
+        clock.Follow(44500, true, 1, 4500, false);
+        check(clock.Position(4500) == 44500, "direct reattach corrects fallback");
     }
     static void CheckLight(Action<bool, string> check)
     {

@@ -1,4 +1,4 @@
-param([switch]$Test, [switch]$Benchmark)
+param([switch]$Test, [switch]$Benchmark, [switch]$Preview)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 $dotnet = Join-Path $PSScriptRoot '.sdk\dotnet.exe'
@@ -28,6 +28,11 @@ if ($Test -or $Benchmark) {
     }
     if ($Benchmark -and !$Test) { return }
 }
-& $dotnet publish $project -c Release @flags -p:DebugType=None -p:EnableCompressionInSingleFile=false -o dist
+$output = 'dist'
+if ($Preview) {
+    $output = 'dist\words-preview'
+    $flags += '-p:InformationalVersion=1.0.2+words-preview'
+}
+& $dotnet publish $project -c Release @flags -p:DebugType=None -p:EnableCompressionInSingleFile=false -o $output
 if ($LASTEXITCODE) { throw 'Publish failed' }
-Get-Item 'dist\LumaLyrics.exe' | Select-Object FullName,Length
+Get-Item (Join-Path $output 'LumaLyrics.exe') | Select-Object FullName,Length
