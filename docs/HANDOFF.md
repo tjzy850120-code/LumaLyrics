@@ -1,56 +1,75 @@
 # Luma Lyrics 开发交接
 
-## v1.0.2 的两条同步路径
+Windows 11 x64 · C# / WPF · .NET 10。功能和操作见 [README](../README.md)。[v1.0.4](https://github.com/tjzy850120-code/LumaLyrics/releases/tag/v1.0.4) 汇总了上次公开发布 v1.0.2 之后的改动，v1.0.3 仅在本机验证。
 
-歌曲卡片显示的进度来源和歌词来源分别处理。先确认歌曲是否匹配，再看播放进度是否跟随播放器，最后检查逐字时间。可以在「同步」页分别关闭直读和补全来定位问题。
+## 代码入口
 
-| 入口 | 用途 |
-| --- | --- |
-| [CloudClock.cs](../src/CloudClock.cs)、[Media.cs](../src/Media.cs) | 只读采样、曲目核对、失效回退 |
-| [Core.cs](../src/Core.cs)、[Program.cs](../src/Program.cs) | 播放时钟、手动对齐、取消过期任务、显示来源 |
-| [ClientLyrics.cs](../src/ClientLyrics.cs)、[Catalog.cs](../src/Catalog.cs) | 网易云本地识别、原始歌词、手选与导入 |
-| [WordSources.cs](../src/WordSources.cs)、[WordUpgrade.cs](../src/WordUpgrade.cs) | QQ 音乐和酷狗查询、匹配校验、补全缓存 |
-| [Verify.cs](../src/Verify.cs) | 仅 Debug 版包含测试入口 |
+排查不同步时，先核对歌曲版本，再看播放进度来源，最后检查逐字时间。「同步」页的直读和补全开关可以分别关闭。
 
-### 播放进度
+| 任务 | 主要文件 | 维护要点 |
+| --- | --- | --- |
+| 识别歌曲 | [ClientLyrics](../src/ClientLyrics.cs)、[Catalog](../src/Catalog.cs) | 手选和导入优先。网易云 ID 有歧义时回退到缓存或在线搜索。 |
+| 手动匹配 | [PickSong](../src/PickSong.xaml.cs)、[ManualSearch](../src/ManualSearch.cs) | 只查当前标签。切换来源、更改搜索词或关窗时取消等待，应用前复核曲目。 |
+| 逐字补全 | [WordSources](../src/WordSources.cs)、[WordUpgrade](../src/WordUpgrade.cs) | 仅补全自动匹配且时长已知的网易云逐行歌词。按句核对，保留原文，未通过的行沿用原时间。 |
+| 播放进度 | [CloudClock](../src/CloudClock.cs)、[Media](../src/Media.cs)、[PlaybackBar](../src/PlaybackBar.cs) | 依次尝试直读、系统时间轴、播放栏和本地估时。 |
+| 状态与设置 | [Program](../src/Program.cs)、[Core](../src/Core.cs)、[PanelWindow](../src/PanelWindow.xaml.cs) | 切歌、手选和导入时取消旧任务。单曲偏移独立于手动对齐。 |
+| 歌词显示 | [Reveal](../src/Reveal.cs)、[Overlay](../src/Overlay.cs)、[Backdrop](../src/Backdrop.cs)、[FrameScheduler](../src/FrameScheduler.cs) | 逐字效果仅在轻雾模式生效。背景独立合成，90 FPS 是重绘目标。 |
 
-直读限定在已验证的网易云 3.1.45.205680 x64 模块。客户端升级后先验证布局和实际读数，再决定是否增加适配。仅放宽版本或文件校验可能读到错误的时间。播放时目标采样间隔 233 毫秒，暂停时约 1 秒。直读不可用时，依次尝试系统时间轴、底部播放栏和本地时钟。手动对齐可跨普通采样保留，单曲偏移独立保存。
+**缓存分开保存。** `Controller.Apply` 将手选结果标为 `Manual`，在 `lyrics/` 保存完整正文和时间。客户端副本在 `lyrics/client/`，自动补全在 `lyrics/words/`。复用补全前需重新核对曲目、时长并对齐原文。
 
-### 逐字补全
+**网易云升级时**，先检查 `CloudClock.Layout`。每个受支持的版本独立校验模块大小和 SHA-256。播放状态和进度的位置可能分别变化，核实后再添加版本并运行 `-clock`。未知版本保持自动回退。
 
-1. 先显示原词。仅在自动匹配到网易云逐行歌词且时长已知时补全。保留原生逐字、手选、导入、静态及纯音乐内容。
-2. 先校验独立缓存，未命中时并行查询 QQ 音乐和酷狗，优先采用通过校验的 QQ 音乐结果。两路共用 5 秒等待预算。歌名和歌手会发送给查询平台。
-3. 核对歌名、歌手和时长，按顺序比对演唱文本和每句起唱时间。允许分行不同。对至少 20 行的歌曲，最多容许一个仍落在演唱片段内的中间行时间戳偏晚，偏差上限 2.5 秒。无法确认时保留原词。
-4. 只给原词添加时间信息。关闭补全、切歌、手选或导入会取消旧任务。补全缓存位于 `lyrics/words`，与原词、客户端副本分开。再次命中仍需通过文本校验。
+## 柔焦边缘与 Edge 滚动
+
+v1.0.4 的 [Backdrop](../src/Backdrop.cs) 先用 `Filter.Mix` 合成三层柔焦，再用 `Filter.Resolve` 在柔焦覆盖的区域下方补入清晰背景。让清晰背景铺满整个窗口会导致外围画面滞后，过早切断又会让滚动中的网页显出一圈分界。
+
+设三层合成后的覆盖率为 `a`（0 到 1），清晰背景的补入权重为 `clamp(255 × a − 5, 0, 1)`。从中心向外，权重在覆盖率从 `6/255` 降至 `5/255` 时过渡到零。这个约 2% 的切换位置与歌词透明度、模糊半径互相独立。系统不支持组合效果时，`Build` 会回退到分层遮罩。
+
+复测时将歌词靠近 Edge 右侧滚动条，在浅色页面上连续滚动再停下。分别检查柔焦边缘的灰框和外围清晰区域的错位。静态截图可能看不到短暂的分界。记录显示缩放、显卡和停止滚动后的变化，必要时用外部相机拍摄。
 
 ## 构建与验证
 
-使用 Windows 11 x64、.NET 10 SDK 和 PowerShell。首次还原需要 NuGet。运行 `.\build.ps1 -Preview` 可在独立目录构建。运行 `.\build.ps1` 会生成 `dist\LumaLyrics.exe`，构建前应退出占用该文件的实例。发布使用未压缩、自包含的单文件。
+在项目根目录运行 PowerShell。脚本优先使用 `.sdk\dotnet.exe` 和 `.sdk\offline`，没有本地工具时需安装 .NET 10 SDK，缺少离线包时需连接 NuGet。
 
-在仓库根目录按需运行以下测试。每个测试目录都应独立于日常设置目录。调试版根据输出目录的后缀选择测试。
+| 命令 | 结果 |
+| --- | --- |
+| `.\build.ps1 -Preview` | 生成 `dist\words-preview\LumaLyrics.exe`，与正式版共用单实例、设置和缓存。 |
+| `.\build.ps1` | 覆盖 `dist\LumaLyrics.exe`，先从托盘退出正式版。 |
+| `.\build.ps1 -Test` | 运行窗口、媒体会话及联网检查，成功后同样覆盖正式版。 |
+| `.\build.ps1 -Benchmark` | 只跑模拟字幕性能测试，结果在 `.build\bench\test.log`。 |
+
+只做隔离测试时，用 Debug 版运行 [Verify](../src/Verify.cs)。以下命令不会覆盖正式版。
 
 ```powershell
-dotnet build .\src\LumaLyrics.csproj -c Debug -r win-x64 --self-contained true
+$dotnet = 'dotnet'
+$restore = @()
+if (Test-Path .\.sdk\dotnet.exe) {
+    $dotnet = '.\.sdk\dotnet.exe'
+    $env:DOTNET_CLI_HOME = "$PWD\.build"
+    $env:NUGET_PACKAGES = "$PWD\.build\packages"
+}
+if (Test-Path .\.sdk\offline) { $restore += "-p:RestoreSources=$PWD\.sdk\offline" }
+& $dotnet build .\src\LumaLyrics.csproj -c Debug -r win-x64 --self-contained true @restore
+if ($LASTEXITCODE) { throw 'Debug build failed' }
 $exe = '.\src\bin\Debug\net10.0-windows10.0.19041.0\win-x64\LumaLyrics.exe'
-$run = Start-Process -FilePath $exe -ArgumentList '--verify','.build\check-ui' -Wait -PassThru
-Get-Content .\.build\check-ui\test.log
+$out = '.build\check-mix-ui'
+$run = Start-Process -FilePath $exe -ArgumentList '--verify',$out -WindowStyle Hidden -Wait -PassThru
+Get-Content "$out\test.log"
 if ($run.ExitCode) { throw 'Verification failed' }
 ```
 
-| 目录后缀 | 验证范围 |
+修改 `$out` 的目录后缀可切换测试，每轮使用新目录。
+
+| 后缀 | 验证内容 |
 | --- | --- |
-| `-logic` | 离线校验解析、时钟、跨源匹配和缓存 |
-| `-ui` | 离线逻辑及隔离窗口、开关、手选、动效和穿透 |
-| `-words` | 联网查询公开样本《小胡同》，校验补全和离线复用 |
-| `-clock` | 需要已运行的兼容网易云客户端，只读检查进度、回退及恢复 |
-| `-fps` | 模拟歌词重绘频率，不代表实际屏幕刷新率 |
+| `-logic`、`-ui` | 离线逻辑，或逻辑加窗口测试。 |
+| `-mix-ui` | 在支持柔焦的桌面上，额外检查开关、缩放、双行、跳转、换行和字号变化后的合成状态。v1.0.4 本机通过 206 项，末行为 `DONE`。 |
+| `-fps` | 模拟逐字播放。检查 `Single mixed backdrop`、帧间隔和暂停重绘数。成功时日志以 `Paused paints=0` 结束。 |
+| `-search`、`-words` | 联网检查三源搜索，或逐字补全与缓存。 |
+| `-clock` | 只读检查正在运行的网易云客户端，验证直读、回退和重新接入。 |
 
-### 已验证与待复测
-
-- 隔离测试通过 160 项。联网样本有 63 行网易云原词，其中 48 行演唱内容通过补全，另 15 行署名保留。在线目录可能变化，一首样本不能代表曲库覆盖率。
-- 实机已观察到暂停、恢复播放和直读重新连接。仍需进一步验证实际拖动后立即最小化、同名歌曲切换和长时间播放。尚未测量声音与歌词的绝对延迟。
-- Edge 浅色页面滚动偶发灰框仍待定位。本轮保留原有背景柔焦、90 FPS 调度及逐行估算算法。
+发布前还需人工检查切歌时取消旧搜索、同名歌曲选取、手选结果在重启后复用，以及 Edge 滚动表现。自动测试只能确认合成路径和重绘情况。
 
 ## 发布
 
-README 的[最新版下载](https://github.com/tjzy850120-code/LumaLyrics/releases/latest/download/LumaLyrics.exe)依赖附件名 `LumaLyrics.exe`。发布前核对项目版本、目标提交和标签。上传草稿后核对 SHA-256，再设为 Latest，最后通过 README 的链接匿名下载复核。保留旧版供回退。
+同步更新 [项目版本](../src/LumaLyrics.csproj)、[应用清单](../src/app.manifest) 和 README。确认新增源码已纳入 Git，正式程序的 `ProductVersion` 与标签一致，且不含试用标记。推送 `main` 和对应的 `vX.Y.Z` 标签。将 `LumaLyrics.exe` 上传至 GitHub 发布草稿，校验 SHA-256 后设为 Latest，再匿名复核 [README 下载入口](https://github.com/tjzy850120-code/LumaLyrics/releases/latest/download/LumaLyrics.exe)。保留旧版供回退。

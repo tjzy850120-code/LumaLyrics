@@ -31,7 +31,8 @@ if ($Test -or $Benchmark) {
 $output = 'dist'
 if ($Preview) {
     $output = 'dist\words-preview'
-    $flags += '-p:InformationalVersion=1.0.2+words-preview'
+    $version = ([xml](Get-Content -LiteralPath $project -Raw)).Project.PropertyGroup.Version
+    $flags += "-p:InformationalVersion=$version+words-preview"
 }
 & $dotnet publish $project -c Release @flags -p:DebugType=None -p:EnableCompressionInSingleFile=false -o $output
 if ($LASTEXITCODE) { throw 'Publish failed' }

@@ -110,9 +110,11 @@ sealed class Controller : IDisposable
     public void SetSupplementWords(bool enabled)
     {
         p.SupplementWords = enabled;
-        if (Track is not { Cloud: true } song || original is not { } value ||
-            !WordUpgrade.Eligible(song, value)) return;
-        if (enabled) _ = Supplement(song, value, pending.Token);
+        if (Track is not { Cloud: true } song || original is not { } value) return;
+        if (enabled)
+        {
+            if (WordUpgrade.Eligible(song, value)) _ = Supplement(song, value, pending.Token);
+        }
         else
         {
             CancelSupplement();
@@ -235,7 +237,10 @@ sealed class Controller : IDisposable
             if (changed) Redraw();
             return;
         }
+        bool acquiredDuration = Track?.Duration <= 0 && s.Song.Duration > 0;
         Track = s.Song;
+        if (acquiredDuration && original is { Duration: <= 0 } entry && sheet == entry.Lyrics)
+            UseDuration(Track, entry, Track.Duration);
         bool aligned = sync == "手动对齐";
         if (playing && !s.Playing) pausedAt = Environment.TickCount64;
         playing = s.Playing; speed = s.Rate;
@@ -307,9 +312,8 @@ sealed class Controller : IDisposable
                 if (token.IsCancellationRequested || Track?.Key != song.Key) return;
                 if (value != null)
                 {
-                    Apply(song, value, false);
-                    if (poll.IsEnabled && p.SupplementWords && WordUpgrade.Eligible(song, value))
-                        _ = Supplement(song, value, token);
+                    Apply(Track, value, false);
+                    TrySupplement(Track, value);
                 }
                 else MissingLyrics("未找到歌词，可重新匹配或导入本地文件。");
             }).Task), token);
@@ -318,6 +322,11 @@ sealed class Controller : IDisposable
         {
             if (!token.IsCancellationRequested) MissingLyrics("歌词服务暂时不可用，请检查网络或导入本地文件。");
         }
+    }
+    void TrySupplement(Track song, Entry value)
+    {
+        if (poll.IsEnabled && p.SupplementWords && WordUpgrade.Eligible(song, value))
+            _ = Supplement(song, value, pending.Token);
     }
     CancellationTokenSource? supplement;
     void CancelSupplement()
@@ -376,7 +385,7 @@ sealed class Controller : IDisposable
         if (!sheet.Timed && sheet.Lines.Length > 0) panel.StaticText.SelectedIndex = 0;
         panel.LinePicker.ItemsSource = sheet.Timed ? sheet.Lines.Select(l => $"{Math.Max(0, l.At) / 60000:00}:{Math.Max(0, l.At) / 1000 % 60:00}  {l.Text}").ToArray() : null;
         panel.LinePicker.IsEnabled = sheet.Timed;
-        panel.Detail.Text = supplemented ? $"已用{sheet.Origin.Split(" · ")[0]}补全逐字时间，保留网易云原词。" :
+        panel.Detail.Text = supplemented ? $"已用{sheet.Origin.Split(" · ")[0]}补全 {WordUpgrade.Count(sheet)} 行逐字时间，其余行保留原时间。" :
             sheet.Origin + (saved ? "" : " · 未能写入缓存") +
             (sheet.Timed ? "。可选择正在唱的那句对齐，仅影响歌词时钟。" :
              sheet.Lines.Length > 1 ? "。选中一行即可在桌面显示。" : "。没有可滚动的时间轴。");
@@ -390,11 +399,18 @@ sealed class Controller : IDisposable
         try
         {
             int duration = await Catalog.LookupDuration(song, token);
-            if (duration <= 0 || token.IsCancellationRequested || Track?.Key != song.Key || sheet != value.Lyrics) return;
-            Preferences.Write(Catalog.Cache(song, value), value with { Duration = duration });
-            player.SetDuration(song.Key, duration, value.Manual ? 0 : value.ClientId);
+            if (duration <= 0 || token.IsCancellationRequested || Track?.Key != song.Key ||
+                !ReferenceEquals(original, value) || sheet != value.Lyrics) return;
+            UseDuration(Track, value, duration);
         }
         catch { /* Continue estimating locally if the duration is unavailable. */ }
+    }
+    void UseDuration(Track song, Entry value, int duration)
+    {
+        original = value with { Duration = duration };
+        Preferences.Write(Catalog.Cache(song, value), original);
+        player.SetDuration(song.Key, duration, value.Manual ? 0 : value.ClientId);
+        TrySupplement(song, original);
     }
     void Redraw() => Draw();
     void Draw()

@@ -23,6 +23,7 @@ sealed class Preferences
     public string Tint { get; set; } = "#FFFDF7";
     public bool Words { get; set; } = true;
     public bool Mist { get; set; } = true;
+    public bool SingleLift { get; set; }
     public bool Next { get; set; } = true;
     public bool Outline { get; set; } = true;
     public bool Shadow { get; set; } = true;

@@ -8,13 +8,14 @@ namespace Luma;
 readonly record struct Cue(int Index, int Length, double Start, double Finish)
 {
     public Glow Light { get; init; }
-    public double LiftStart { get; init; }
+    public double BeatStart { get; init; }
+    public double BeatEnd { get; init; }
     public double LiftEnd { get; init; }
     public double Lift(double ms)
     {
-        if (ms <= LiftStart || ms >= LiftEnd) return 0;
-        double ramp = Math.Min(320, (LiftEnd - LiftStart) * .45);
-        double u = Math.Min(1, Math.Min(ms - LiftStart, LiftEnd - ms) / ramp);
+        if (ms <= BeatStart || ms >= LiftEnd) return 0;
+        double ramp = Math.Min(320, (LiftEnd - BeatStart) * .45);
+        double u = Math.Min(1, Math.Min(ms - BeatStart, LiftEnd - ms) / ramp);
         return u * u * u * (10 + u * (6 * u - 15));
     }
     public double Progress(double ms)
@@ -43,6 +44,19 @@ readonly record struct Glow(double Start, double Lead, double Peak, double Tail,
         if (ms < Tail) return Fade(Peak, Tail, 1, Tail == End ? 0 : .60);
         if (ms < Last) return Fade(Tail, Last, .60, Last == End ? 0 : .24);
         return Fade(Last, End, .24, 0);
+    }
+}
+
+// A raised cosine spans exactly five glyph advances. Its sum is constant
+// inside a phrase, so equal-width text doesn't breathe on every beat.
+readonly record struct Pulse(double Center, double Amount, int First, int Last)
+{
+    internal const double Growth = .22;
+    internal double Scale(int index)
+    {
+        double distance = Math.Abs(index - Center);
+        if (Amount <= 0 || index < First || index > Last || distance >= 2.5) return 1;
+        return 1 + Growth * Amount * .5 * (1 + Math.Cos(distance * Math.PI / 2.5));
     }
 }
 
@@ -123,12 +137,19 @@ static class Reveal
     }
     static void AddAccents(Cue[] sung, Cue[] result)
     {
-        // Clip overlapping word stamps so only one glyph can leave the baseline.
+        // Keep the true beats separate from the longer cross-fades. Join tiny
+        // gaps and cut overlaps at the next onset, without crossing a pause.
         double next = double.PositiveInfinity;
         for (int i = sung.Length - 1; i >= 0; i--)
         {
             if (sung[i].Finish <= sung[i].Start) continue;
-            result[i] = result[i] with { LiftStart = sung[i].Start, LiftEnd = Math.Min(next, sung[i].Finish) };
+            double end = next - sung[i].Finish <= 95 ? next : sung[i].Finish;
+            result[i] = result[i] with
+            {
+                BeatStart = sung[i].Start, BeatEnd = Math.Max(sung[i].Start, end),
+                // Only the flowing scale bridges a short silence.
+                LiftEnd = Math.Min(next, sung[i].Finish)
+            };
             next = Math.Min(next, sung[i].Start);
         }
         double Peak(int i) => (sung[i].Start + sung[i].Finish) * .5;
@@ -151,15 +172,43 @@ static class Reveal
     static bool Adjacent(Cue a, Cue b) => a.Start < a.Finish && b.Start < b.Finish &&
         b.Start >= a.Start && b.Finish >= a.Finish && b.Start - a.Finish <= 95;
 
+    internal static Pulse Magnification(Cue[] cues, double ms)
+    {
+        if (!double.IsFinite(ms)) return default;
+        bool Joined(int left) => cues[left].BeatStart < cues[left].BeatEnd &&
+            cues[left].BeatEnd == cues[left + 1].BeatStart && cues[left + 1].BeatStart < cues[left + 1].BeatEnd;
+        for (int i = 0; i < cues.Length; i++)
+        {
+            var cue = cues[i];
+            if (ms < cue.BeatStart || ms >= cue.BeatEnd) continue;
+            int first = i, last = i;
+            while (first > 0 && first > i - 2 && Joined(first - 1)) first--;
+            while (last + 1 < cues.Length && last < i + 2 && Joined(last)) last++;
+            // Hold the center on a sustained note. Two adjacent beats meet
+            // exactly halfway between letters, regardless of their durations.
+            double half = Math.Min(320, (cue.BeatEnd - cue.BeatStart) / 2);
+            double enter = Math.Min(1, (ms - cue.BeatStart) / half);
+            double exit = Math.Min(1, (cue.BeatEnd - ms) / half);
+            static double Smooth(double u) => u * u * (3 - 2 * u);
+            double amount = (first == i ? Smooth(Smooth(enter)) : 1) * (last == i ? Smooth(Smooth(exit)) : 1);
+            // Return to the exact unscaled pixel grid before the last paint.
+            if (amount < .001) return default;
+            double center = i - (first < i ? (1 - enter) / 2 : 0) + (last > i ? (1 - exit) / 2 : 0);
+            return new(center, amount, first, last);
+        }
+        return default;
+    }
+
     public static double Next(Cue[] cues, double time, double rate)
     {
         double delay = double.PositiveInfinity;
         if (rate <= 0) return delay;
         foreach (var cue in cues)
         {
-            if (time >= cue.Finish) continue;
+            double finish = Math.Max(cue.Finish, cue.BeatEnd);
+            if (time >= finish) continue;
             if (time < cue.Start) delay = Math.Min(delay, (cue.Start - time) / rate);
-            else delay = Math.Min(delay, Math.Min(FrameMs, (cue.Finish - time) / rate));
+            else delay = Math.Min(delay, Math.Min(FrameMs, (finish - time) / rate));
         }
         return delay;
     }
@@ -170,7 +219,7 @@ static class Reveal
 sealed class MistStrip
 {
     // Blend premultiplied pixels rather than stacking translucent images.
-    // Each character keeps the same bitmap and destination, including its last frame.
+    // Scaling changes only the destination, never the cached focus bitmap.
     sealed class Cell
     {
         public readonly double X;
@@ -179,10 +228,11 @@ sealed class MistStrip
         readonly byte[] clear, middle, soft;
         readonly WriteableBitmap bitmap;
         readonly int stride;
-        readonly double travel;
+        public readonly double Advance;
+        public Rect Destination;
         int previous = -1, previousShift = -1;
 
-        public Cell(double x, Rect bounds, Int32Rect source, double lift, BitmapSource full, BitmapSource mid,
+        public Cell(double x, Rect bounds, Int32Rect source, double advance, BitmapSource full, BitmapSource mid,
                     BitmapSource blurred, BitmapSource halo)
         {
             X = x;
@@ -190,7 +240,7 @@ sealed class MistStrip
             Halo = new CroppedBitmap(halo, source);
             Halo.Freeze();
             stride = source.Width * 4;
-            travel = lift * full.DpiY / 96;
+            Advance = advance;
             bitmap = new WriteableBitmap(source.Width, source.Height, full.DpiX, full.DpiY, PixelFormats.Pbgra32, null);
             byte[] Read(BitmapSource image)
             {
@@ -206,11 +256,10 @@ sealed class MistStrip
         public BitmapSource At(double u, double lift, byte[] pixels)
         {
             int step = (int)Math.Round(u * 1024);
-            int shift = (int)Math.Round(travel * lift * 256);
+            int shift = (int)Math.Round(lift * bitmap.DpiY / 96 * 256);
             if (step == previous && shift == previousShift) return bitmap;
             previous = step;
             previousShift = shift;
-            // Match both endpoint opacity and position before the timer stops.
             double t = step / 1024d;
             int rows = shift >> 8, fraction = shift & 255;
             var first = t < .5 ? soft : middle;
@@ -222,7 +271,7 @@ sealed class MistStrip
             int length = first.Length - offset;
             for (int i = 0; i < length; i++)
                 pixels[i] = (byte)((first[i + offset] * a + second[i + offset] * b + 128) >> 8);
-            Array.Clear(pixels, length, offset);
+            if (offset > 0) Array.Clear(pixels, length, offset);
             // Sample the row below for fractional upward travel, top to bottom.
             if (fraction != 0)
                 for (int i = 0; i < first.Length - stride; i++)
@@ -235,6 +284,7 @@ sealed class MistStrip
     readonly BitmapSource wave;
     readonly byte[] scratch;
     readonly double size, inset;
+    public double VerticalMargin => Ink.Height * Pulse.Growth / 2;
     public double LiftHeight => size * .10;
     public Rect Ink { get; }
     public MistStrip(string value, FormattedText text, Func<string, FormattedText> format, Cue[] cues,
@@ -246,7 +296,7 @@ sealed class MistStrip
         double width = text.WidthIncludingTrailingWhitespace + cues.Length * (2 * inset + 3);
         double scale = Math.Min(pixelsPerDip, 8190 / Math.Max(width, 1));
         int height = Math.Max(1, (int)Math.Ceiling((text.Height + 2 * inset) * scale));
-        var cuts = new (int left, int width, double x, Rect bounds)[cues.Length];
+        var cuts = new (int left, int width, double x, Rect bounds, double advance)[cues.Length];
         var shapes = new GeometryGroup { FillRule = FillRule.Nonzero };
         var ink = Rect.Empty;
         int column = 0;
@@ -268,7 +318,7 @@ sealed class MistStrip
             }
             shapes.Children.Add(shape);
             int cw = Math.Max(1, (int)Math.Ceiling((glyph.WidthIncludingTrailingWhitespace + inset * 2) * scale));
-            cuts[i] = (column, cw, x, local);
+            cuts[i] = (column, cw, x, local, glyph.WidthIncludingTrailingWhitespace);
             column += cw;
         }
         Ink = ink;
@@ -300,7 +350,7 @@ sealed class MistStrip
         {
             var cut = cuts[i];
             cells[i] = new(cut.x, cut.bounds, new Int32Rect(cut.left, 0, cut.width, height),
-                LiftHeight, clear, middle, soft, halo);
+                cut.advance, clear, middle, soft, halo);
         }
     }
 
@@ -345,10 +395,41 @@ sealed class MistStrip
         return edge;
     }
 
-    public void Paint(DrawingContext dc, Cue[] cues, double ms, double x, double top, double zoom, double dpi)
+    public void Paint(DrawingContext dc, Cue[] cues, double ms, double x, double top, double zoom, double dpi,
+        double viewport = double.PositiveInfinity, bool singleLift = false)
     {
         double Snap(double value) => Math.Round(value * dpi) / dpi;
         double baseline = Snap(top - inset * zoom);
+        var pulse = singleLift ? default : Reveal.Magnification(cues, ms);
+        // Share the extra advance across both sides of the line. At a screen
+        // edge, put the spare width on the side that still has room.
+        double extra = 0;
+        for (int i = pulse.First; pulse.Amount > 0 && i <= pulse.Last; i++)
+            extra += cells[i].Advance * (pulse.Scale(i) - 1) * zoom;
+        double offset = -extra / 2;
+        if (double.IsFinite(viewport) && extra > 0)
+        {
+            double free = viewport - Ink.Width * zoom - extra;
+            // Scrolling text deliberately crosses the clip. Re-anchoring it
+            // at either edge would introduce a jump during horizontal motion.
+            if (free >= 0)
+            {
+                double margin = Math.Min(5, free / 2);
+                double left = x + Ink.Left * zoom;
+                offset = Math.Clamp(left + offset, margin, free - margin) - left;
+            }
+        }
+        for (int i = 0; i < cells.Length; i++)
+        {
+            var cell = cells[i];
+            double factor = pulse.Scale(i);
+            double grow = (factor - 1) * zoom;
+            double midY = cell.Bounds.IsEmpty ? 0 : cell.Bounds.Top + cell.Bounds.Height / 2;
+            double left = Snap(x + (cell.X - inset) * zoom) + offset - inset * grow;
+            cell.Destination = new Rect(left, baseline - midY * grow,
+                cell.Halo.Width * zoom * factor, cell.Halo.Height * zoom * factor);
+            offset += cell.Advance * grow;
+        }
         // Draw all the light first so an expanding wave can't wash out adjacent strokes.
         // The trailing halo lingers after focus settles. Keep the outward wave subtle.
         if (double.IsFinite(ms))
@@ -360,15 +441,16 @@ sealed class MistStrip
                 var b = cell.Bounds;
                 if (b.IsEmpty) continue;
                 double u = cues[i].Progress(ms);
-                double left = Snap(x + (cell.X - inset) * zoom);
-                double y = baseline - LiftHeight * cues[i].Lift(ms) * zoom;
+                var rect = cell.Destination;
+                if (singleLift) rect.Y -= LiftHeight * cues[i].Lift(ms) * zoom;
                 dc.PushOpacity(.68 * strength);
-                dc.DrawImage(cell.Halo, new Rect(left, y, cell.Halo.Width * zoom, cell.Halo.Height * zoom));
+                dc.DrawImage(cell.Halo, rect);
                 dc.Pop();
 
                 if (u <= 0 || u >= 1) continue;
-                var center = new Point(left + (b.Left + b.Width / 2) * zoom, y + (b.Top + b.Height / 2) * zoom);
-                double radius = size * zoom * (.51 + .65 * u);
+                double scale = rect.Width / cell.Halo.Width;
+                var center = new Point(rect.Left + (b.Left + b.Width / 2) * scale, rect.Top + (b.Top + b.Height / 2) * scale);
+                double radius = size * scale * (.51 + .65 * u);
                 double weight = Math.Clamp((b.Width + b.Height) / (size * 1.6), .15, 1);
                 dc.PushOpacity(.09 * 4 * u * (1 - u) * strength * weight);
                 dc.DrawImage(wave, new Rect(center.X - radius, center.Y - radius, 2 * radius, 2 * radius));
@@ -377,9 +459,8 @@ sealed class MistStrip
         for (int i = 0; i < cells.Length; i++)
         {
             var cell = cells[i];
-            var image = cell.At(cues[i].Progress(ms), cues[i].Lift(ms), scratch);
-            var rect = new Rect(Snap(x + (cell.X - inset) * zoom), baseline, image.Width * zoom, image.Height * zoom);
-            dc.DrawImage(image, rect);
+            double lift = singleLift ? LiftHeight * cues[i].Lift(ms) : 0;
+            dc.DrawImage(cell.At(cues[i].Progress(ms), lift, scratch), cell.Destination);
         }
     }
 }

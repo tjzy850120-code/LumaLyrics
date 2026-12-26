@@ -25,6 +25,19 @@ static class Verify
         {
             try
             {
+                if (folder.EndsWith("-search"))
+                {
+                    foreach (var provider in Enum.GetValues<LyricProvider>())
+                    {
+                        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                        var rows = await WordSources.SearchManual(provider, "平凡之路 朴树", limit.Token);
+                        Check(rows.Any(row => row.Title.Contains("平凡之路") && row.Artist.Contains("朴树") &&
+                            row.Duration > 0), $"{provider} search returned {rows.Length} song choices");
+                    }
+                    log.WriteLine("DONE");
+                    app.Shutdown(0);
+                    return;
+                }
                 if (folder.EndsWith("-words"))
                 {
                     await CheckLiveWords(log);
@@ -108,12 +121,12 @@ static class Verify
                 Check(Reveal.Sequence(textOnly, 9000)[^1].Finish == 7000 &&
                     Reveal.Sequence(textOnly, 70000)[^1].Finish == 7000, "six second cap from line start");
                 Check(Reveal.Sequence(new Line(500, "月"), 1500)[0].Finish == 1250 &&
-                    Reveal.Sequence(textOnly, 1000).All(c => c.Lift(1000) == 0 && c.Progress(1000) == 1), "short and zero length lines");
-                bool Solo(Cue[] seq, double ms, int index) =>
-                    seq.Select((c,i) => c.Lift(ms) == (i == index ? 1 : 0)).All(x => x);
-                Check(Enumerable.Range(0, 10).All(i => Solo(wave, 1150 + 300 * i, i)), "LRC lifts one glyph per beat");
-                Check(Solo(wave, double.NegativeInfinity, -1) && Solo(wave, double.PositiveInfinity, -1) &&
-                    Solo(wave, 4000, -1), "preview, outgoing and settled glyphs aligned");
+                    Reveal.Sequence(textOnly, 1000).All(c => c.BeatStart == c.BeatEnd && c.Progress(1000) == 1), "short and zero length lines");
+                double Scale(Cue[] seq, double ms, int i) => Reveal.Magnification(seq, ms).Scale(i);
+                bool Resting(Cue[] seq, double ms) => Reveal.Magnification(seq, ms).Amount == 0;
+                Check(Enumerable.Range(0, 10).All(i => Scale(wave, 1150 + 300 * i, i) == 1.22), "LRC magnification follows estimated beats");
+                Check(Resting(wave, double.NegativeInfinity) && Resting(wave, double.PositiveInfinity) &&
+                    Resting(wave, 4000), "preview, outgoing and settled glyphs at original size");
                 int Moving(Cue[] sequence, double ms) => sequence.Count(c => c.Progress(ms) is > 0 and < 1);
                 Check(Moving(wave, 1920) == 3, "three concurrent LRC fades");
                 Check(Math.Abs(Reveal.Next(wave, 1920, 1) * 90 - 1000) < .001, "90 Hz active lyric cadence");
@@ -132,20 +145,42 @@ static class Verify
                         && line[3].Light.Strength(peak + 10) > level[3];
                 }
                 Check(Trail(run) && run[2].Light.Peak == 750, "YRC light follows unblended syllable timing");
+                var crest = Reveal.Magnification(run, 750);
+                bool Solo(Cue[] seq, double ms, int index) =>
+                    seq.Select((c,i) => c.Lift(ms) == (i == index ? 1 : 0)).All(x => x);
                 Check(Solo(run, 750, 2) && run[2].Lift(650) is > 0 and < 1 &&
-                    run[2].Lift(650) == run[2].Lift(850), "YRC smooth rise and return within a syllable");
+                    run[2].Lift(650) == run[2].Lift(850), "single lift retains its original easing");
+                Check(Enumerable.Range(0, 10).All(i => Solo(wave, 1150 + 300 * i, i)) &&
+                    Solo(wave, double.NegativeInfinity, -1) && Solo(wave, double.PositiveInfinity, -1),
+                    "single lift follows line estimates and excludes preview and outgoing lines");
+                Check(crest.Scale(2) == 1.22 && crest.Scale(1) is > 1.14 and < 1.15 &&
+                    crest.Scale(0) is > 1.02 and < 1.03 && crest.Scale(1) == crest.Scale(3) &&
+                    crest.Scale(0) == crest.Scale(4), "five-glyph peak and symmetric shoulders");
+                Check(Enumerable.Range(0, 2).All(i => Scale(run, 720, i) > Scale(run, 780, i) &&
+                    Scale(run, 720, 4-i) < Scale(run, 780, 4-i)), "previous two shrink while next two grow");
+                Check(Enumerable.Range(0, 5).All(i => Math.Abs(Scale(run, 899.999, i) - Scale(run, 900, i)) < .00001) &&
+                    Scale(run, 900, 2) == Scale(run, 900, 3), "continuous handoff between two beats");
+                Check(Enumerable.Range(1800, 1200).All(t =>
+                    Math.Abs(Enumerable.Range(0, 10).Sum(i => Scale(wave, t, i)-1) - .55) < .00001 &&
+                    Enumerable.Range(0, 10).Count(i => Scale(wave, t, i) > 1) <= 5), "bounded wave keeps equal-width lines steady");
                 var simultaneous = Reveal.Sequence(Sheet.Parse("[0,1200](0,900,0)风(300,900,0)吹", "test").Lines[0], 1200);
-                Check(Enumerable.Range(0, 1201).All(t => simultaneous.Count(c => c.Lift(t) > 0) <= 1), "one lift despite overlapping timestamps");
+                Check(Enumerable.Range(0, 1201).All(t => simultaneous.Count(c => c.Lift(t) > 0) <= 1),
+                    "lift remains exclusive across overlapping syllables");
+                var shortRest = Reveal.Sequence(Sheet.Parse("[0,640](0,300,0)风(340,300,0)吹", "test").Lines[0], 640);
+                Check(Solo(shortRest, 320, -1) && Scale(shortRest, 320, 0) > 1, "only scaling bridges a short rest");
+                Check(Scale(simultaneous, 150, 0) == 1.22 && Scale(simultaneous, 750, 1) == 1.22 &&
+                    Scale(simultaneous, 300, 0) == Scale(simultaneous, 300, 1), "overlapping stamps yield a single moving peak");
                 Check(Trail(wave) && wave.All(c => c.Light.Strength(4000) == 0), "LRC trail ends with last fade");
                 var multi = Reveal.Sequence(Sheet.Parse("[0,2000](0,1200,0)轻轻的风", "test").Lines[0], 2000);
                 Check(Moving(multi, 450) == 3 && multi[^1].Finish == 1200, "multi-character word overlap");
-                Check(Trail(multi) && Solo(multi, 450, 1), "four glyph light trail and single lift inside one timed word");
+                Check(Trail(multi) && Scale(multi, 450, 1) == 1.22, "scale and light follow glyphs inside one timed word");
                 var held = Reveal.Sequence(Sheet.Parse("[0,10000](0,9500,0)风", "test").Lines[0], 10000);
-                Check(held[0].Finish == 9500 && Solo(held, 8000, 0), "real word duration is not capped");
+                Check(held[0].Finish == 9500 && Scale(held, 8000, 0) == 1.22, "sustained word holds its peak");
                 var actual = Reveal.Sequence(Sheet.Parse("[500,4000](500,800,0)星光(2500,400,0)来(3100,300,0)临", "test").Lines[0], 4500);
                 Check(actual[0].Start == 500 && actual[1].Finish == 1300 && actual[2].Start == 2500 && actual[3].Start == 3100, "respect real word boundaries");
                 Check(Reveal.Next(actual, 1500, 1) == 1000 && Reveal.Next(actual, 1500, 2) == 500, "sleep during gaps");
-                Check(actual.All(c => c.Light.Strength(1500) == 0 && c.Lift(1500) == 0), "no light or lift crosses a rest");
+                Check(actual.All(c => c.Light.Strength(1500) == 0) && Resting(actual, 1500) &&
+                    Scale(actual, 1100, 2) == 1 && Scale(actual, 2700, 1) == 1, "no light or scale crosses a rest");
                 Check(Reveal.Sequence(new Line(0, "a\u0301 🎶字"), 2000).Length == 3, "graphemes and spaces");
                 Check(double.IsPositiveInfinity(Reveal.Next(wave, 4000, 1)) && wave.All(g => g.Progress(4000) == 1), "clear and idle final quarter");
                 var area = new System.Drawing.Rectangle(-1920, 0, 1920, 1040);
@@ -223,7 +258,13 @@ static class Verify
                     Capture(c.panel, "controls"); Capture(win, "overlay");
                     var canvas = (Subtitle)win.Content;
                     bool expectFog = OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000) && !SystemParameters.HighContrast;
+                    void CheckMix(string stage)
+                    {
+                        if (folder.EndsWith("-mix-ui"))
+                            Check(win.BackdropMixed && win.BackdropColorAdjusted, "single mixed backdrop: " + stage);
+                    }
                     Check((win.BackdropHandle != 0) == expectFog, "backdrop window follows supported settings");
+                    CheckMix("initial");
                     if (expectFog) log.WriteLine($"Compositor color matrix enabled: {win.BackdropColorAdjusted}");
                     async Task ToggleFog(bool enabled)
                     {
@@ -238,6 +279,7 @@ static class Verify
                     var beforeResize = win.BackdropHandle;
                     win.Width -= 120; await Task.Delay(100);
                     Check(win.BackdropHandle == beforeResize && canvas.RenderedFog.Current.Bounds.Width > 0, "reuse backdrop on resize");
+                    CheckMix("toggle and resize");
                     win.Width += 120; await Task.Delay(100);
                     canvas.SetBias(-440, -56); await Task.Delay(75); Capture(win, "left");
                     canvas.SetBias(439, 55); await Task.Delay(75); Capture(win, "right");
@@ -259,7 +301,8 @@ static class Verify
                     c.Open(); await Task.Delay(100);
                     Check(win.Editing && c.panel.IsVisible, "reopen");
                     var second = new Track("月光落在安静的街道上", "Luma", "", 200000, "cloudmusic.exe");
-                    Preferences.Write(Catalog.Cache(second), new Entry(test, ""));
+                    // Pin the fixture so a previous run's simulated client cache cannot replace it.
+                    Preferences.Write(Catalog.Cache(second), new Entry(test, "", Manual: true));
                     c.Update(new(song, false, 1, 3000, "测试", null));
                     c.Update(new(second, true, 1, 1600, "系统同步", null, new(true, true, true, 200000)));
                     await Task.Delay(450);
@@ -285,7 +328,8 @@ static class Verify
                     await WordUpgrade.Find(second, original, default, (_,_) => Task.FromResult<Sheet?>(parts), (_,_) => Task.FromResult<Sheet?>(null));
                     ToggleWords(true);
                     await Task.Delay(400);
-                    Check(c.panel.Info.Text.Contains("QQ 音乐 · 逐字") && c.panel.LinePicker.Items.Count == 2, "toggle applies cached word source");
+                    Check(c.panel.Info.Text.Contains("QQ 音乐 · 逐字") && c.panel.LinePicker.Items.Count == 2 &&
+                        c.panel.Detail.Text.Contains("补全 2 行"), "toggle applies cached word source and reports coverage");
                     Capture(c.panel, "word-source");
                     ToggleWords(false);
                     await Task.Delay(450);
@@ -311,6 +355,10 @@ static class Verify
                     Check(double.IsPositiveInfinity(canvas.Frame(phrase, null, 4200, 5000, 1)), "no timer after last word");
                     async Task<byte[]> SamplePixels(int ms)
                     {
+                        // Sample only the lyric layer. Moving the mouse across the
+                        // editor changes the border independently of lyric time.
+                        canvas.Edit = false;
+                        canvas.InvalidateVisual();
                         c.Update(new(second, false, 1, ms, "测试", null));
                         await Task.Delay(65);
                         var bmp = new RenderTargetBitmap((int)win.ActualWidth, (int)win.ActualHeight, 96, 96, PixelFormats.Pbgra32);
@@ -328,12 +376,35 @@ static class Verify
                     var maxDelta = near.Zip(settled, (a, b) => Math.Abs(a - b)).Max();
                     log.WriteLine($"Last 25 ms max channel delta: {maxDelta}/255");
                     Check(maxDelta <= 5, "no final pixel snap");
+                    c.panel.Look.IsChecked = true;
+                    var flowPixels = await SamplePixels(1200);
+                    Check(c.panel.MotionRow.IsVisible && c.panel.FlowMotion.IsChecked == true,
+                        "mist defaults to flowing scale");
+                    c.panel.LiftMotion.IsChecked = true;
+                    await Task.Delay(450);
+                    Capture(c.panel, "lift-choice");
+                    Capture(win, "lift-paused");
+                    Check(Preferences.Load().SingleLift && !(await SamplePixels(1200)).SequenceEqual(flowPixels),
+                        "switching to lift changes paused pixels and persists");
+                    Check((await SamplePixels(3200)).SequenceEqual(settled), "lift and scale settle to identical text");
+                    c.panel.WordStyle.SelectedIndex = 1;
+                    Check(c.panel.MotionRow.Visibility == Visibility.Collapsed, "classic hides mist motion choices");
+                    c.panel.WordStyle.SelectedIndex = 2;
+                    Check(c.panel.MotionRow.Visibility == Visibility.Collapsed, "plain hides mist motion choices");
+                    c.panel.WordStyle.SelectedIndex = 0;
+                    Check(c.panel.LiftMotion.IsChecked == true, "returning to mist keeps the motion choice");
+                    c.panel.FlowMotion.IsChecked = true;
+                    await Task.Delay(450);
+                    Check(!Preferences.Load().SingleLift && (await SamplePixels(1200)).SequenceEqual(flowPixels),
+                        "switching back restores flowing scale exactly and persists");
+                    canvas.Edit = win.Editing;
                     var preview = new Line(5000, "晚风吹过了窗台");
                     c.Apply(second, new Entry(new Sheet("逐行", [textOnly, preview]), ""));
                     c.Update(new(second, false, 1, 1940, "测试", null));
                     await Task.Delay(460);
                     Capture(win, "mist-early");
                     var earlyFog = canvas.RenderedFog;
+                    CheckMix("double line");
                     Check(earlyFog.Preview.Alpha > 0 && earlyFog.Current.Bounds.Width > earlyFog.Preview.Bounds.Width,
                         "two distinct lyric mask widths");
                     var ink = canvas.RenderedStrip(textOnly)!.Ink;
@@ -362,11 +433,13 @@ static class Verify
                     await Task.Delay(70);
                     Capture(win, "mist-full");
                     Check(canvas.RenderedFog.Focus.Bounds.Width > earlyFog.Focus.Bounds.Width, "blur expands as glyphs appear");
+                    CheckMix("expanded focus");
                     Check(canvas.Frame(textOnly, preview, 4200, 5000, 1) == 800, "wake at next sentence");
                     c.Update(new(second, false, 1, 1940, "测试", null));
                     await Task.Delay(80);
                     Capture(win, "mist-seek");
                     Check(earlyFog == canvas.RenderedFog, "seek restores exact backdrop");
+                    CheckMix("seek");
                     Check(File.ReadAllBytes(Path.Combine(Preferences.Root,"mist-early.png")).SequenceEqual(
                         File.ReadAllBytes(Path.Combine(Preferences.Root,"mist-seek.png"))), "seek restores identical image");
                     var waiting = canvas.RenderedStrip(preview);
@@ -375,6 +448,7 @@ static class Verify
                     await Task.Delay(115);
                     Check(ReferenceEquals(waiting, canvas.RenderedStrip(preview)), "promotion reuses soft glyphs");
                     Capture(win, "mist-rise");
+                    CheckMix("line transition");
                     await Task.Delay(350);
                     Capture(win, "mist-start");
                     Check(!c.AnimationPending, "no animation loop for paused preview");
@@ -390,6 +464,7 @@ static class Verify
                     c.panel.SizeBar.Value = 18;
                     await Task.Delay(110);
                     Capture(win, "small");
+                    CheckMix("font size rebuild");
                     c.panel.SizeBar.Value = 36;
                     c.Update(new(second, true, 1, 123000, "测试", null));
                     c.Apply(second, new Entry(plain, ""));
@@ -406,6 +481,8 @@ static class Verify
                     Check(Preferences.Read<Entry>(Catalog.Cache(second))?.Lyrics is { Timed:false, Lines.Length:3 }, "static cache");
                     c.Apply(second, new Entry(timed, ""));
                     Check(c.panel.LinePicker.Items.Count == 3 && c.panel.LinePicker.IsEnabled, "restore timed controls");
+                    c.Open();
+                    await CheckPicker(c, second, Check, Capture);
                 }
                 if (folder.EndsWith("-ui")) { log.WriteLine("DONE"); app.Shutdown(0); return; }
                 using var player = new Player();
@@ -440,6 +517,93 @@ static class Verify
         };
         return app.Run();
     }
+    static async Task CheckPicker(Controller c, Track song, Action<bool, string> check, Action<Window, string> capture)
+    {
+        var qq = WordSources.Parse("[1000,500]甲(1000,250)乙(1250,250)", false, true)!;
+        var kg = WordSources.Parse("[1000,500]<0,250,0>甲<250,250,0>乙", true, true)!;
+        check(qq.Origin == "QQ 音乐 · 逐字" && kg.Origin == "酷狗 · 逐字" &&
+            qq.Lines[0].Parts[1].At == 1250 && kg.Lines[0].Parts[1].At == 1250, "manual QRC and KRC timing");
+        check(WordSources.Parse("[00:01]甲\n[00:04]乙", false, true) is { Origin: "QQ 音乐 · 逐行", Lines.Length: 2 }
+            && WordSources.Parse("", true, true) == null, "manual line fallback and empty lyrics");
+        TaskCompletionSource<SongChoice[]> delayedSearch = new();
+        TaskCompletionSource<Entry?> delayedPick = new();
+        int calls = 0;
+        string last = "";
+        Task<SongChoice[]> Fake(LyricProvider source, string query, CancellationToken token)
+        {
+            last = query;
+            if (++calls == 1) return delayedSearch.Task;
+            if (query == "无结果") return Task.FromResult<SongChoice[]>([]);
+            if (query == "失败") throw new IOException();
+            var entry = new Entry(source == LyricProvider.QQMusic ? qq : kg, "", song.Duration);
+            return Task.FromResult<SongChoice[]>([
+                new("月光落在安静的街道上", "Luma", "晚风", 200000, _ => Task.FromResult<Entry?>(entry)),
+                new("月光落在安静的街道上 (Live)", "Luma / 星河", "夏夜音乐会", 224000, _ => delayedPick.Task),
+                new("月光落在安静的街道上 (伴奏)", "Luma", "晚风", 200000, _ => Task.FromResult<Entry?>(null))
+            ]);
+        }
+        void Click(System.Windows.Controls.Button button) =>
+            button.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+        var picker = new PickSong(c.panel, c, song, Fake);
+        picker.Show(); await Task.Delay(80);
+        check(picker.NetEase.IsChecked == true && calls == 1 && !picker.Use.IsEnabled, "picker starts on NetEase only");
+        picker.QQMusic.IsChecked = true;
+        delayedSearch.SetResult([]);
+        await Task.Delay(80);
+        check(calls == 2 && picker.Results.Items.Count == 3 && last == $"{song.Title} {song.Artist}",
+            "late search cannot replace QQ results");
+        picker.Results.SelectedIndex = 1;
+        await Task.Delay(80);
+        capture(picker, "manual-search");
+        Click(picker.Use);
+        picker.Kugou.IsChecked = true;
+        delayedPick.SetResult(new(qq, ""));
+        await Task.Delay(50);
+        check(picker.IsVisible && !picker.Use.IsEnabled && picker.Results.Items.Count == 3 && calls == 3,
+            "switching to Kugou cancels pending selection");
+        picker.QQMusic.IsChecked = true;
+        check(calls == 3 && picker.Results.Items.Count == 3, "reuse same-query results by provider");
+        picker.Query.Text = "无结果"; Click(picker.Search);
+        check(picker.Results.Items.Count == 0 && picker.Status.Text.Contains("未找到"), "empty manual search");
+        picker.Query.Text = "失败"; Click(picker.Search);
+        check(picker.Search.IsEnabled && picker.Status.Text.Contains("失败"), "manual search can retry after errors");
+        picker.Query.Text = "  月光  "; picker.Kugou.IsChecked = true;
+        check(calls == 6 && last == "月光", "edited query resets all provider results");
+        picker.Results.SelectedIndex = 2; Click(picker.Use);
+        check(picker.IsVisible && picker.Status.Text.Contains("没有歌词"), "empty pick keeps picker open");
+        picker.Results.SelectedIndex = 0; Click(picker.Use);
+        check(!picker.IsVisible && Preferences.Read<Entry>(Catalog.Cache(song)) is
+            { Manual: true, Lyrics.Origin: "酷狗 · 逐字" }, "Kugou pick saved as manual");
+        picker = new PickSong(c.panel, c, song, Fake);
+        picker.Show(); await Task.Delay(50);
+        picker.QQMusic.IsChecked = true;
+        picker.Results.SelectedIndex = 0; Click(picker.Use);
+        check(!picker.IsVisible && Preferences.Read<Entry>(Catalog.Cache(song)) is
+            { Manual: true, Lyrics.Origin: "QQ 音乐 · 逐字" }, "QQ pick replaces previous manual selection");
+        delayedPick = new();
+        picker = new PickSong(c.panel, c, song, Fake);
+        picker.Show(); await Task.Delay(50);
+        picker.Kugou.IsChecked = true;
+        picker.Results.SelectedIndex = 1; Click(picker.Use);
+        var next = new Track("下一首", "Luma", "", 200000, "test");
+        Preferences.Write(Catalog.Cache(next), new Entry(qq, "", Manual: true));
+        c.Update(new(next, false, 1, 0, "测试", null));
+        delayedPick.SetResult(new(kg, ""));
+        await Task.Delay(100);
+        check(picker.Status.Text.Contains("已切换") && !picker.Use.IsEnabled &&
+            Preferences.Read<Entry>(Catalog.Cache(next))?.Lyrics.Origin == qq.Origin &&
+            Preferences.Read<Entry>(Catalog.Cache(song))?.Lyrics.Origin == qq.Origin, "track change rejects pending pick");
+        picker.Close();
+        delayedPick = new();
+        picker = new PickSong(c.panel, c, next, Fake);
+        picker.Show(); await Task.Delay(50);
+        picker.Results.SelectedIndex = 1; Click(picker.Use);
+        picker.Close();
+        delayedPick.SetResult(new(kg, ""));
+        await Task.Delay(50);
+        check(Preferences.Read<Entry>(Catalog.Cache(next))?.Lyrics.Origin == qq.Origin, "closing picker discards late lyrics");
+    }
+
     static async Task CheckWordUpgrade(Action<bool, string> check)
     {
         var song = new Track("词源测试", "甲", "", 180000, "cloudmusic.exe");
@@ -469,6 +633,48 @@ static class Verify
             "reject mismatched vocal anchors");
         check(Merge(qq with { Lines = [qq.Lines[0], qq.Lines[1], new(5200, "星辰", [new(5200,100,0,1), new(5100,100,1,1)])] }) == null,
             "reject reversed word times");
+        check(WordSources.Matches(song, song.Title, "乙、甲、丙", song.Duration) &&
+            WordSources.Matches(song with { Artist = "甲 / 乙" }, song.Title, "乙&甲", song.Duration) &&
+            !WordSources.Matches(song with { Artist = "甲 / 乙" }, song.Title, "甲 / 丙", song.Duration) &&
+            !WordSources.Matches(song, song.Title, "乙 / 甲乙", song.Duration), "collaboration order and whole artist credits");
+        var rows = new[] { "风穿过树梢", "灯映在桥下", "水面有微光", "云飘过远山", "窗外下小雨", "风穿过树梢" };
+        var plain = new Sheet(native.Lyrics.Origin, rows.Select((s, i) => new Line(4000 * i + 2000, s)).ToArray());
+        Line TimedRow(int at, string text) => new(at, text,
+            text.Select((_, i) => new Syllable(at + i * 300, 300, i, 1)).ToArray());
+        var complete = new Sheet(kg.Origin, plain.Lines.Select(l => TimedRow(l.At + 100, l.Text)).ToArray());
+        var patchy = complete with { Origin = qq.Origin, Lines = [
+            TimedRow(200, "制谱 Music Copyist：甲"), TimedRow(2100, "風穿過樹梢"), complete.Lines[1],
+            TimedRow(10100, "水面有星光"), .. complete.Lines[3..]] };
+        var partial = WordUpgrade.Merge(song, plain, patchy)!;
+        check(partial.Lines.Select(l => l.Text).SequenceEqual(rows) &&
+            partial.Lines[0].At == 2100 && partial.Lines[5].At == 22100 &&
+            ReferenceEquals(partial.Lines[2], plain.Lines[2]) && partial.Lines.Count(l => l.Parts.Length > 1) == 5,
+            "different credit, script and one changed line preserve original text and chorus positions");
+        var gap = WordUpgrade.Merge(song, plain, complete with { Lines = [..complete.Lines[..2], ..complete.Lines[3..]] });
+        check(gap?.Lines[2].Parts.Length == 0 && gap.Lines[3].At == 14100, "resume alignment after omitted line");
+        var clipped = WordUpgrade.Merge(song, plain, complete with { Lines = [
+            TimedRow(2100, rows[0]) with { Parts = [new(2100,300,0,3), new(6100,300,3,2)] },
+            ..complete.Lines[1..]] });
+        check(clipped?.Lines[0].Parts.Length == 0 && clipped.Lines[1].At == 6100, "do not map a phrase across the next line");
+        check(WordUpgrade.Merge(song, plain, complete with { Lines = complete.Lines[..3] }) == null &&
+            WordUpgrade.Merge(song, plain, complete with { Lines = plain.Lines.Select(l => TimedRow(l.At+3000, l.Text)).ToArray() }) == null,
+            "reject sparse coverage and wrong performance times");
+        var credits = new Sheet(qq.Origin, [..qq.Lines, TimedRow(8000, "编曲 Arranger：甲"), TimedRow(16000, "乐队 Orchestra：乙")]);
+        check(Merge(credits) != null, "exclude bilingual production credits on short tracks");
+        var longer = native with { Lyrics = plain, ClientId = 923 };
+        var ranked = await WordUpgrade.Find(song, longer, default,
+            (_,_) => Task.FromResult<Sheet?>(patchy), (_,_) => Task.FromResult<Sheet?>(complete));
+        check(ranked?.Origin == kg.Origin, "prefer more verified word lines over provider order");
+        var tie = await WordUpgrade.Find(song, longer with { ClientId = 924 }, default,
+            (_,_) => Task.FromResult<Sheet?>(complete with { Origin = qq.Origin }), (_,_) => Task.FromResult<Sheet?>(complete));
+        check(tie?.Origin == qq.Origin, "prefer QQ at equal coverage");
+        var partialEntry = longer with { ClientId = 925 };
+        await WordUpgrade.Find(song, partialEntry, default, (_,_) => Task.FromResult<Sheet?>(patchy), (_,_) => Task.FromResult<Sheet?>(null));
+        int retries = 0;
+        Task<Sheet?> Offline(Track _, CancellationToken ct) { retries++; return Task.FromResult<Sheet?>(null); }
+        var replay = await WordUpgrade.Find(song, partialEntry, default, Offline, Offline);
+        check(retries == 0 && replay?.Lines[2].Parts.Length == 0 && replay.Lines[3].Parts.Length == 5,
+            "partial cache replay preserves fallback rows without network");
         int calls = 0;
         Task<Sheet?> Miss(Track _, CancellationToken ct) { calls++; return Task.FromResult<Sheet?>(null); }
         Task<Sheet?> Fetch(Track _, CancellationToken ct) { calls++; return Task.FromResult<Sheet?>(kg); }
@@ -521,7 +727,8 @@ static class Verify
         Preferences.Write(WordUpgrade.Cache(song), new { ClientId = -1 });
         var timer = System.Diagnostics.Stopwatch.StartNew();
         var result = await WordUpgrade.Find(song, native, limit.Token,
-            (_, ct) => Test("qq", WordSources.FromQQ, ct), (_, ct) => Test("kg", WordSources.FromKugou, ct));
+            (_, ct) => Test("qq", (t, c) => WordSources.FromQQ(t, c), ct),
+            (_, ct) => Test("kg", (t, c) => WordSources.FromKugou(t, c), ct));
         if (result == null || !result.Lines.Select(l => l.Text).SequenceEqual(native.Lyrics.Lines.Select(l => l.Text)) ||
             result.Lines.Count(l => l.Parts.Length > 0) < 40) throw new Exception("No verified lyric upgrade");
         log.WriteLine($"PASS {result.Origin} lines={result.Lines.Count(l => l.Parts.Length > 0)} elapsed={timer.ElapsedMilliseconds}ms");
@@ -533,6 +740,13 @@ static class Verify
     }
     static void CheckDirectClock(Action<bool, string> check)
     {
+        var old = CloudClock.Layout.ForVersion("3.1.45.205680");
+        var current = CloudClock.Layout.ForVersion("3.1.46.205697");
+        check(old is { Size: 0x2714000, Audio: 0x22032f0, Position: 0x2196268 } &&
+            current is { Size: 0x2726000, Audio: 0x2213590, Position: 0x21a6288 } &&
+            old.Hash != current.Hash, "direct clock uses separate verified builds");
+        check(CloudClock.Layout.ForVersion(null) == null && CloudClock.Layout.ForVersion("3.1.46.205698") == null &&
+            CloudClock.Layout.ForVersion("3.1.46") == null, "direct clock refuses unknown builds");
         var song = new Track("A", "B", "", 200000, "cloudmusic.exe");
         var live = new CloudSample(123, 20000, 200000, true, 1000);
         var guard = new CloudTimeline();
@@ -682,6 +896,7 @@ static class Verify
         await Task.Delay(6000);
         canvas.FogChanged -= Paint;
         if (times.Count < 2 || c.overlay.BackdropHandle == 0) throw new Exception("Missing lyric frames or backdrop");
+        log.WriteLine($"Single mixed backdrop: {c.overlay.BackdropMixed}");
         var intervals = times.Zip(times.Skip(1), (a,b) => b-a).Order().ToArray();
         log.WriteLine($"WPF active YRC paints={times.Count} fps={1000 / intervals.Average():F2} " +
             $"p50={intervals[intervals.Length / 2]:F2}ms p95={intervals[(int)(intervals.Length * .95)]:F2}ms");

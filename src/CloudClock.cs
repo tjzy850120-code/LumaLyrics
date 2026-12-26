@@ -5,13 +5,21 @@ using System.Security.Cryptography;
 
 namespace Luma;
 
-// Windows x64 CloudMusic 3.1.45.205680 only. Field meanings cross-checked against
-// Melos (Players/NetEase.cs). Offsets below are for this exact local image.
-// An update disables this source until its layout has been verified independently.
+// Windows x64 CloudMusic. Cross-checked offline against Melos (Players/NetEase.cs).
+// Each verified image has its own pair of playback fields. No runtime scanning.
 sealed class CloudClock : IDisposable
 {
-    const string ImageHash = "A368A66E175D621C2475CF0B0B0B331FEE725BC0E19DA5D52AFD1FAC5E2A4A79";
-    const int Audio = 0x22032f0, Position = 0x2196268;
+    internal sealed record Layout(int Size, string Hash, int Audio, int Position)
+    {
+        public static Layout? ForVersion(string? version) => version switch
+        {
+            "3.1.45.205680" => new(0x2714000, "A368A66E175D621C2475CF0B0B0B331FEE725BC0E19DA5D52AFD1FAC5E2A4A79",
+                0x22032f0, 0x2196268),
+            "3.1.46.205697" => new(0x2726000, "8638B51C043AEC9DFD0534958B13B9B1881F89C65A9793F4BDE51E3B135F209F",
+                0x2213590, 0x21a6288),
+            _ => null
+        };
+    }
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern nint FindWindow(string className, string? title);
     [DllImport("user32.dll")]
@@ -23,7 +31,7 @@ sealed class CloudClock : IDisposable
 
     readonly object gate = new();
     SafeProcessHandle? handle;
-    nint module;
+    nint audio, positionAddress;
     int owner;
     long retry;
     bool disposed;
@@ -32,7 +40,7 @@ sealed class CloudClock : IDisposable
     {
         handle?.Dispose();
         handle = null;
-        module = 0;
+        audio = positionAddress = 0;
     }
 
     public void Dispose()
@@ -50,7 +58,7 @@ sealed class CloudClock : IDisposable
         using var process = Process.GetProcessById(pid);
         if (!process.ProcessName.Equals("cloudmusic", StringComparison.OrdinalIgnoreCase)) return false;
         using var exe = process.MainModule;
-        if (exe?.FileVersionInfo.FileVersion != "3.1.45.205680") return false;
+        if (exe == null || Layout.ForVersion(exe.FileVersionInfo.FileVersion) is not { } layout) return false;
         var path = Path.Combine(Path.GetDirectoryName(exe.FileName)!, "cloudmusic.dll");
         var modules = process.Modules;
         try
@@ -58,12 +66,13 @@ sealed class CloudClock : IDisposable
             foreach (ProcessModule image in modules)
             {
                 if (!path.Equals(image.FileName, StringComparison.OrdinalIgnoreCase) ||
-                    image.ModuleMemorySize != 0x2714000) continue;
+                    image.ModuleMemorySize != layout.Size) continue;
                 using var file = File.OpenRead(path);
-                if (Convert.ToHexString(SHA256.HashData(file)) != ImageHash) return false;
+                if (Convert.ToHexString(SHA256.HashData(file)) != layout.Hash) return false;
                 handle = OpenProcess(0x10 /* PROCESS_VM_READ */, false, pid);
                 if (handle.IsInvalid || process.HasExited) return false;
-                module = image.BaseAddress;
+                audio = image.BaseAddress + layout.Audio;
+                positionAddress = image.BaseAddress + layout.Position;
                 return true;
             }
             return false;
@@ -122,13 +131,12 @@ sealed class CloudClock : IDisposable
                     retry = Environment.TickCount64 + 60000;
                     return null;
                 }
-                nint audio = module + Audio;
                 int state = (int)Word(audio + 0x60, 4);
                 nint info = (nint)Word(audio + 0x50);
                 if (state is not (1 or 2) || info == 0) return null;
                 long id = SongId(info);
                 double duration = BitConverter.Int64BitsToDouble(Word(audio + 0xa8)) * 1000;
-                double position = BitConverter.Int64BitsToDouble(Word(module + Position)) * 1000;
+                double position = BitConverter.Int64BitsToDouble(Word(positionAddress)) * 1000;
                 double tick = PlayClock.Milliseconds;
                 if (info != (nint)Word(audio + 0x50) || state != (int)Word(audio + 0x60, 4)) return null;
                 return new(id, position, duration, state == 1, tick);

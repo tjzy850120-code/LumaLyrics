@@ -40,10 +40,20 @@ partial class PanelWindow : Window
         }
         Bind(EnabledBox, p.Enabled, v => p.Enabled = v);
         WordStyle.SelectedIndex = !p.Words ? 2 : p.Mist ? 0 : 1;
+        MotionRow.Visibility = WordStyle.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
+        (p.SingleLift ? LiftMotion : FlowMotion).IsChecked = true;
+        void MotionChanged(object sender, RoutedEventArgs e)
+        {
+            p.SingleLift = sender == LiftMotion;
+            app.Style();
+        }
+        FlowMotion.Checked += MotionChanged;
+        LiftMotion.Checked += MotionChanged;
         WordStyle.SelectionChanged += (_, _) =>
         {
             p.Words = WordStyle.SelectedIndex != 2;
             p.Mist = WordStyle.SelectedIndex == 0;
+            MotionRow.Visibility = p.Mist ? Visibility.Visible : Visibility.Collapsed;
             app.Style();
         };
         Bind(NextBox, p.Next, v => p.Next = v);
@@ -201,62 +211,3 @@ partial class PanelWindow : Window
         Artwork.ImageSource = bitmap;
     }
 }
-
-sealed class PickSong : Window
-{
-    public PickSong(PanelWindow owner, Controller app, Track song)
-    {
-        Title = "匹配网易云歌词"; Owner = owner; WindowStartupLocation = WindowStartupLocation.CenterOwner;
-        Width = 410; Height = 390; ResizeMode = ResizeMode.NoResize;
-#pragma warning disable WPF0001
-        ThemeMode = ThemeMode.System;
-#pragma warning restore WPF0001
-        Background = owner.Background; Foreground = owner.Foreground;
-        var layout = new DockPanel { Margin = new(16) };
-        var top = new DockPanel();
-        var query = new TextBox { Text = song.Title + " " + song.Artist };
-        var search = new Button { Content = "搜索", IsDefault = true, Margin = new(8, 0, 0, 0) };
-        var status = new TextBlock { Margin = new(0, 8, 0, 8), Text = "双击选择正确的歌曲版本" };
-        var use = new Button { Content = "使用所选歌词", Margin = new(0, 8, 0, 0) };
-        var list = new ListBox();
-        void DockIt(DockPanel container, UIElement element, Dock dock) { DockPanel.SetDock(element, dock); container.Children.Add(element); }
-        DockIt(top, search, Dock.Right); top.Children.Add(query);
-        DockIt(layout, top, Dock.Top); DockIt(layout, status, Dock.Top); DockIt(layout, use, Dock.Bottom);
-        layout.Children.Add(list); Content = layout;
-        var cts = new CancellationTokenSource();
-        Closed += (_, _) => cts.Cancel();
-        async Task Search()
-        {
-            if (!search.IsEnabled) return;
-            list.ItemsSource = null; status.Text = "正在搜索…"; search.IsEnabled = false;
-            try
-            {
-                var items = await Catalog.Search(query.Text, cts.Token);
-                list.ItemsSource = items; status.Text = items.Length == 0 ? "未找到结果，试试简化歌名。" : "双击选择正确的歌曲版本";
-            }
-            catch { status.Text = "搜索失败，请检查网络。"; }
-            finally { search.IsEnabled = true; }
-        }
-        async Task Choose()
-        {
-            if (!use.IsEnabled || list.SelectedItem is not Candidate c) return;
-            use.IsEnabled = search.IsEnabled = false;
-            try
-            {
-                var result = await Catalog.Download(c, cts.Token);
-                if (cts.IsCancellationRequested) return;
-                if (app.Track?.Key != song.Key) { status.Text = "歌曲已切换，请重新打开匹配窗口。"; return; }
-                if (result == null) { status.Text = "此版本没有歌词内容，请换一个版本。"; return; }
-                app.Apply(song, result); Close();
-            }
-            catch { status.Text = "获取歌词失败，请重试。"; }
-            finally { use.IsEnabled = search.IsEnabled = true; }
-        }
-        search.Click += async (_, _) => await Search();
-        Loaded += async (_, _) => await Search();
-        use.Click += async (_, _) => await Choose();
-        list.MouseDoubleClick += async (_, _) => await Choose();
-    }
-}
-
-

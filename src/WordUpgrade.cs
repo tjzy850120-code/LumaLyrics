@@ -7,6 +7,8 @@ namespace Luma;
 static class WordUpgrade
 {
     internal delegate Task<Sheet?> Source(Track track, CancellationToken token);
+    static bool HasWords(Line line) => line.Parts.Length > 1 && line.Parts[^1].At > line.Parts[0].At;
+    internal static int Count(Sheet sheet) => sheet.Lines.Count(HasWords);
     internal static bool Eligible(Track track, Entry entry) =>
         track.Cloud && !entry.Manual && !entry.Lyrics.Instrumental && entry.Lyrics.Timed &&
         entry.Lyrics.Origin.StartsWith("网易云", StringComparison.Ordinal) &&
@@ -18,7 +20,10 @@ static class WordUpgrade
     // Different editions often move production credits from the end to the intro.
     // Keep the original rows on screen and compare only sung text.
     static readonly Regex Credit = new(
-        @"^\s*(?:作[词詞曲]|[词詞曲]|词曲|填词|编曲|編曲|制作人?|製作人?|监制|出品.*?|发行.*?|企划|策划|经纪公司|封面.*?|宣传.*?|统筹|版权.*?|录音.*?|混音.*?|混缩.*?|母带.*?|和声.*?|和音.*?|人声.*?|配唱.*?|吉他.*?|贝斯.*?|钢琴.*?|鼓手?|键盘.*?|弦乐.*?|小提琴|大提琴|音频编辑|编写|演唱|原唱|歌手|专辑|lyrics.*?|composer.*?|arrang.*?|produc.*?|mix.*?|master.*?|written by.*?)[ \t]*[:：]",
+        @"^\s*(?:作[词詞曲]|[词詞曲]|词曲|填词|编曲|編曲|制作人?|製作人?|监制|出品.*?|发行.*?|企划|策划|经纪公司|封面.*?|宣传.*?|统筹|版权.*?|" +
+        @"录音.*?|混音.*?|混缩.*?|母带.*?|和声.*?|和音.*?|人声.*?|配唱.*?|吉他.*?|贝斯.*?|钢琴.*?|鼓手?|键盘.*?|弦乐.*?|小提琴|大提琴|竖琴|制谱|乐队|合唱|" +
+        @"音频编辑|编写|演唱|原唱|歌手|专辑|lyrics.*?|composer.*?|arrang.*?|produc.*?|mix.*?|master.*?|written by.*?)" +
+        @"(?:[ \t]+[a-z][a-z &/.-]{0,40})?[ \t]*[:：]",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(50));
 
     static bool Info(Track song, Line line)
@@ -34,7 +39,7 @@ static class WordUpgrade
     // any punctuation, while using the other recording's actual syllable times.
     static IEnumerable<(int Index, string Text)> Units(string text)
     {
-        var it = StringInfo.GetTextElementEnumerator(text);
+        var it = StringInfo.GetTextElementEnumerator(WordSources.Simplify(text));
         while (it.MoveNext())
         {
             var unit = it.GetTextElement().Normalize(NormalizationForm.FormKC);
@@ -43,10 +48,12 @@ static class WordUpgrade
         }
     }
 
-    internal static Sheet? Merge(Track song, Sheet original, Sheet other)
+    // Keep positions in the original string. A literal match can cross source line
+    // breaks, but never start or end in the middle of a multi-character word.
+    readonly record struct TimedUnit(string Text, Syllable Part);
+    static List<TimedUnit>? Timeline(Track song, Sheet other)
     {
-        if (song.Duration <= 0 || other.Lines.Length is < 1 or > 3000 || other.Instrumental) return null;
-        var timed = new List<(string Text, Syllable Part)>();
+        List<TimedUnit> timed = [];
         foreach (var line in other.Lines)
         {
             if (Info(song, line)) continue;
@@ -60,54 +67,104 @@ static class WordUpgrade
                 offset = part.Index + part.Length;
                 foreach (var unit in Units(line.Text[part.Index..offset]))
                 {
-                    if (part.Duration == 0 || timed.Count > 60000 ||
+                    if (part.Duration == 0 || timed.Count >= 60000 ||
                         timed.Count > 0 && part.At < timed[^1].Part.At) return null;
-                    timed.Add((unit.Text, part));
+                    timed.Add(new(unit.Text, part));
                 }
             }
             if (Units(line.Text[offset..]).Any()) return null;
         }
+        return timed;
+    }
 
-        int cursor = 0, sung = 0, late = 0, lastStart = -1;
-        bool hasWords = false;
-        List<Line> output = [];
-        foreach (var row in original.Lines)
+    static Line Project(Line row, (int Index, string Text)[] units, List<TimedUnit> timed, int first)
+    {
+        List<Syllable> parts = [];
+        for (int i = 0; i < units.Length; i++)
         {
-            if (Info(song, row)) { output.Add(row); continue; }
-            var units = Units(row.Text).ToArray();
-            if (units.Length == 0) { output.Add(row); continue; }
-            int first = cursor;
-            List<Syllable> parts = [];
-            for (int i = 0; i < units.Length; i++, cursor++)
-            {
-                if (cursor >= timed.Count || units[i].Text != timed[cursor].Text) return null;
-                var stamp = timed[cursor].Part;
-                if (cursor > 0 && ReferenceEquals(stamp, timed[cursor - 1].Part))
-                {
-                    if (i == 0) return null; // A split inside a word has no verified start.
-                    continue;
-                }
-                if (parts.Count > 0) parts[^1] = parts[^1] with { Length = units[i].Index - parts[^1].Index };
-                parts.Add(stamp with { Index = units[i].Index, Length = row.Text.Length - units[i].Index });
-            }
-            int start = timed[first].Part.At;
-            if (start <= lastStart) return null;
-            lastStart = start;
-            int delta = row.At - start;
-            if (Math.Abs((long)delta) > 1250)
-            {
-                // One late interior stamp is tolerable only inside the actual phrase
-                // and when at least 95% of all vocal anchors agree.
-                if (++late > 1 || sung == 0 || cursor == timed.Count || delta is < 0 or > 2500 ||
-                    row.At >= parts[^1].At + parts[^1].Duration) return null;
-            }
-            hasWords |= parts.Count > 1 && parts[^1].At > start;
-            sung++;
-            output.Add(new(start, row.Text, parts.ToArray()));
+            var stamp = timed[first + i].Part;
+            if (i > 0 && ReferenceEquals(stamp, timed[first + i - 1].Part)) continue;
+            if (parts.Count > 0) parts[^1] = parts[^1] with { Length = units[i].Index - parts[^1].Index };
+            parts.Add(stamp with { Index = units[i].Index, Length = row.Text.Length - units[i].Index });
         }
-        if (cursor != timed.Count || !hasWords || sung < 2 || late * 20 > sung ||
-            output.Zip(output.Skip(1), (a,b) => a.At >= b.At).Any(x => x)) return null;
-        return new(other.Origin, output.ToArray());
+        return new(parts[0].At, row.Text, parts.ToArray());
+    }
+
+    internal static Sheet? Merge(Track song, Sheet original, Sheet other)
+    {
+        if (song.Duration <= 0 || other.Lines.Length is < 1 or > 3000 || other.Instrumental || other.Static ||
+            Timeline(song, other) is not { Count: > 0 } timed) return null;
+
+        bool Boundary(int i) => i == 0 || i == timed.Count || !ReferenceEquals(timed[i - 1].Part, timed[i].Part);
+        var output = original.Lines.ToArray();
+        int cursor = 0, rows = 0, total = 0;
+        bool haveAnchor = false;
+        var lengths = new int[output.Length];
+        for (int r = 0; r < output.Length; r++)
+        {
+            var row = output[r];
+            if (Info(song, row)) continue;
+            var units = Units(row.Text).ToArray();
+            if (units.Length == 0) continue;
+            rows++;
+            total += units.Length;
+            lengths[r] = units.Length;
+
+            // Search only near this particular performance of the phrase. Never
+            // reuse a word for another occurrence of a repeated chorus.
+            while (cursor < timed.Count && timed[cursor].Part.At < row.At - 2500L) cursor++;
+            int best = -1;
+            long distance = long.MaxValue;
+            for (int i = cursor; i <= timed.Count - units.Length; i++)
+            {
+                int start = timed[i].Part.At;
+                if (start > row.At + 1250L) break;
+                int end = i + units.Length;
+                if (!Boundary(i) || !Boundary(end) || r > 0 && start <= output[r - 1].At) continue;
+                long delta = Math.Abs((long)row.At - start);
+                // Retain the old exception for an interior LRC stamp inside a
+                // longer phrase, only with supporting anchors on a long track.
+                var last = timed[end - 1].Part;
+                if (delta > 1250 && (!haveAnchor || end == timed.Count ||
+                    original.Lines.Length < 20 || row.At >= (long)last.At + last.Duration)) continue;
+                int j = 0;
+                while (j < units.Length && timed[i + j].Text == units[j].Text) j++;
+                if (j != units.Length || delta > distance) continue;
+                best = delta == distance ? -1 : i;
+                distance = delta;
+            }
+            if (best < 0) continue;
+            output[r] = Project(row, units, timed, best);
+            haveAnchor = true;
+            cursor = best + units.Length;
+        }
+
+        // Only now is the next line's actual start known. Work backwards so
+        // restoring a line cannot clip the end of an earlier phrase.
+        int matched = 0, covered = 0, words = 0, late = 0;
+        for (int r = output.Length - 1; r >= 0; r--)
+        {
+            var mapped = output[r];
+            if (mapped.Parts.Length == 0) continue;
+            bool delayed = original.Lines[r].At - (long)mapped.At > 1250;
+            if (r + 1 < output.Length && mapped.Parts[^1].At >= output[r + 1].At ||
+                delayed && (matched == 0 || rows < 20 || late > 0))
+            {
+                output[r] = original.Lines[r];
+                continue;
+            }
+            if (delayed) late++;
+            matched++;
+            covered += lengths[r];
+            if (HasWords(mapped)) words++;
+        }
+        // Short lyrics need a complete match. Longer ones can leave uncertain
+        // rows untouched, provided most of the recording agrees on both sides.
+        bool complete = matched == rows && covered == timed.Count;
+        if (words == 0 || matched < 2) return null;
+        if (!complete && (matched < 4 || covered < 16 || matched < rows * .60 ||
+            covered < total * .60 || covered < timed.Count * .50)) return null;
+        return new(other.Origin, output);
     }
 
     sealed record CachedWords(long ClientId, int Duration, Sheet Words);
@@ -133,19 +190,40 @@ static class WordUpgrade
 
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
         limit.CancelAfter(5000);
-        async Task<(Sheet Raw, Sheet Result)?> Try(Source source)
+        async Task<(Sheet Raw, Sheet Result)?> Try(Source? source, bool useQQ)
         {
             try
             {
-                var other = await source(song, limit.Token).WaitAsync(limit.Token);
-                if (other != null && Merge(song, native.Lyrics, other) is { } result) return (other, result);
+                var ct = limit.Token;
+                if (source != null)
+                {
+                    var raw = await source(song, ct).WaitAsync(ct);
+                    return raw != null && Merge(song, native.Lyrics, raw) is { } merged ? (raw, merged) : null;
+                }
+                Sheet? result = null;
+                bool Accept(Sheet candidate) => (result = Merge(song, native.Lyrics, candidate)) != null;
+                var other = useQQ ? await WordSources.FromQQ(song, ct, Accept) : await WordSources.FromKugou(song, ct, Accept);
+                if (other != null && result != null) return (other, result);
             }
             catch (Exception e) when (e is not OutOfMemoryException) { /* An optional source failed. */ }
             return null;
         }
-        var preferred = Try(qq ?? WordSources.FromQQ);
-        var alternative = Try(kugou ?? WordSources.FromKugou);
-        var winner = await preferred ?? await alternative;
+        var preferred = Try(qq, true);
+        var alternative = Try(kugou, false);
+        var first = await Task.WhenAny(preferred, alternative);
+        var second = first == preferred ? alternative : preferred;
+        var winner = await first;
+        if (winner == null) winner = await second;
+        else
+        {
+            // Give the other provider a short chance to improve coverage.
+            await Task.WhenAny(second, Task.Delay(650, limit.Token));
+            if (second.IsCompletedSuccessfully && second.Result is { } next)
+            {
+                int gain = Count(next.Result) - Count(winner.Value.Result);
+                if (gain > 0 || gain == 0 && second == preferred) winner = next;
+            }
+        }
         limit.Cancel();
         token.ThrowIfCancellationRequested();
         if (winner == null) return null;

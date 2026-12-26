@@ -23,6 +23,7 @@ sealed class Overlay : Window
 #if DEBUG
     internal nint BackdropHandle => backdrop.VisibleHandle;
     internal bool BackdropColorAdjusted => backdrop.ColorAdjusted;
+    internal bool BackdropMixed => backdrop.UsingMix;
 #endif
     readonly Action changed;
     nint hwnd;
@@ -286,7 +287,8 @@ sealed class Subtitle(Preferences p) : FrameworkElement
             if (time != ms && !redraw)
             {
                 foreach (var cue in cues)
-                    if (cue.Progress(time) != cue.Progress(ms)) { redraw = true; break; }
+                    if (cue.Progress(time) != cue.Progress(ms) || ms >= cue.BeatStart && ms < cue.BeatEnd ||
+                        time >= cue.BeatStart && time < cue.BeatEnd) { redraw = true; break; }
             }
         }
         next = after; time = ms; end = until;
@@ -396,8 +398,9 @@ sealed class Subtitle(Preferences p) : FrameworkElement
         double previewScale = preview?.Strip == null ? 1 : .64;
         scrolling = main.Width > w - 44;
         double gap = p.Size * 1.18;
-        double top = main.Ink.Top - main.Height / 2 - (main.Strip?.LiftHeight ?? 0);
-        double bottom = preview == null ? main.Ink.Bottom - main.Height / 2 :
+        double margin = p.SingleLift ? 0 : main.Strip?.VerticalMargin ?? 0;
+        double top = main.Ink.Top - main.Height / 2 - (p.SingleLift ? main.Strip?.LiftHeight ?? 0 : margin);
+        double bottom = preview == null ? main.Ink.Bottom - main.Height / 2 + margin :
             gap + (preview.Ink.Bottom - preview.Height / 2) * previewScale;
         double y = Math.Clamp(h / 2 - (p.Next ? p.Size * .5 : 0) + biasY, 5 - top, Math.Max(5 - top, h - 5 - bottom));
         EffectiveY = y - h / 2 + (p.Next ? p.Size * .5 : 0);
@@ -472,7 +475,7 @@ sealed class Subtitle(Preferences p) : FrameworkElement
         {
             if (opacity < 1) dc.PushOpacity(opacity);
             strip.Paint(dc, l.Cues!, waiting ? double.NegativeInfinity : main ? time : double.PositiveInfinity,
-                x, y - l.Height * zoom / 2, zoom, dpi);
+                x, y - l.Height * zoom / 2, zoom, dpi, scrolling ? double.PositiveInfinity : ActualWidth, p.SingleLift);
             if (opacity < 1) dc.Pop();
             return;
         }

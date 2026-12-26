@@ -68,10 +68,11 @@ sealed class Backdrop : IDisposable
     double scale;
     int font;
     bool visible;
-    bool failed;
+    bool failed, legacy;
     internal bool ColorAdjusted { get; private set; }
 #if DEBUG
     internal nint VisibleHandle => visible ? window : 0;
+    internal bool UsingMix => visible && !legacy && root?.Children.Count == 1;
 #endif
     public Backdrop(nint lyrics) => this.lyrics = lyrics;
 
@@ -101,6 +102,25 @@ sealed class Backdrop : IDisposable
 
     void Build(Preferences p)
     {
+        if (!legacy)
+        {
+            try
+            {
+                BuildLayers(p, mix: true);
+                return;
+            }
+            catch (Exception ex) when (ex is ArgumentException or COMException or NotSupportedException or NotImplementedException)
+            {
+                // Older compositors may reject a chained effect. Don't retry on each style change.
+                System.Diagnostics.Debug.WriteLine(ex);
+                legacy = true;
+            }
+        }
+        BuildLayers(p, mix: false);
+    }
+
+    void BuildLayers(Preferences p, bool mix)
+    {
         var c = compositor!;
         surfaces.Clear();
         CompositionSurfaceBrush Surface(Windows.UI.Composition.Visual visual)
@@ -125,6 +145,9 @@ sealed class Backdrop : IDisposable
         bool lightText = tint.R * .2126 + tint.G * .7152 + tint.B * .0722 >= 135;
         var sigma = (float)BlurSigma(font * scale);
         var host = c.CreateHostBackdropBrush();
+        // Start on transparency. Outside the blur footprint the application
+        // underneath must be visible directly, not through a delayed sharp copy.
+        CompositionBrush? combined = null;
         ColorAdjusted = false;
         for (int band = 0; band < Bands.Length; band++)
         {
@@ -138,11 +161,24 @@ sealed class Backdrop : IDisposable
             }
             var feather = c.CreateSpriteVisual();
             feather.Brush = Apply(Surface(masks), Filter.Blur((float)(MaskDensity * profile.Feather)));
-            var brush = c.CreateMaskBrush();
-            brush.Mask = Surface(feather);
-            // Use the same live input at each radius. Only the center needs color recovery.
+            var weight = Surface(feather);
             float radius = (float)(sigma * profile.Radius);
-            if (band == Bands.Length - 1)
+            bool center = band == Bands.Length - 1;
+            if (mix)
+            {
+                // Use one factory per band. Windows rejects a single graph containing
+                // all three blurs. Only the final brush is attached to a visual.
+                using var factory = c.CreateEffectFactory(Filter.Mix(radius, band == 0, center, lightText));
+                var result = factory.CreateBrush();
+                if (combined != null) result.SetSourceParameter("Base", combined);
+                result.SetSourceParameter("Input", host);
+                result.SetSourceParameter("Weight", weight);
+                combined = result;
+                continue;
+            }
+            var brush = c.CreateMaskBrush();
+            brush.Mask = weight;
+            if (center)
             {
                 try
                 {
@@ -159,6 +195,18 @@ sealed class Backdrop : IDisposable
             layer.RelativeSizeAdjustment = Vector2.One;
             layer.Brush = brush;
             group.Children.InsertAtTop(layer);
+        }
+        if (mix)
+        {
+            using var factory = c.CreateEffectFactory(Filter.Resolve());
+            var resolved = factory.CreateBrush();
+            resolved.SetSourceParameter("Soft", combined!);
+            resolved.SetSourceParameter("Sharp", c.CreateBackdropBrush());
+            var output = c.CreateSpriteVisual();
+            output.RelativeSizeAdjustment = Vector2.One;
+            output.Brush = resolved;
+            group.Children.InsertAtTop(output);
+            ColorAdjusted = true;
         }
         target!.Root = group;
         root?.Dispose();
@@ -272,10 +320,38 @@ public interface IEffectInterop
     void GetSourceCount(out uint count);
 }
 [ComVisible(true)]
-sealed class Filter(Guid effect, IGraphicsEffectSource input, string[] names, object[] values)
+sealed class Filter(Guid effect, IGraphicsEffectSource input, string[] names, object[] values,
+    IGraphicsEffectSource? second = null)
     : IGraphicsEffect, ICustomQueryInterface, IEffectInterop
 {
     public string Name { get; set; } = "Blur";
+    // D2D Composite takes destination first. SourceIn multiplies by the
+    // destination alpha. SourceOver puts a premultiplied layer on top.
+    const uint SourceOver = 0, SourceIn = 2;
+    static Filter Composite(IGraphicsEffectSource dest, IGraphicsEffectSource src, uint mode, string name) =>
+        new Filter(new("48fc9f51-f6ac-48f1-8b58-3b28ac46f76d"), dest, ["Mode"], [mode], src) { Name = name };
+
+    public static Filter Mix(float sigma, bool first, bool center, bool lightText)
+    {
+        var blur = center ? Material(sigma, lightText) : Blur(sigma);
+        var weighted = Composite(new CompositionEffectSourceParameter("Weight"), blur, SourceIn, "Weighted");
+        return first ? weighted : Composite(new CompositionEffectSourceParameter("Base"), weighted, SourceOver, "Mix");
+    }
+
+    public static Filter Resolve()
+    {
+        // Luma 08 D: fill through the feather, stopping just before it becomes
+        // transparent. Switching at 60% left a visible contour in scrolling Edge.
+        // This is the combined blur coverage, independent of lyric opacity.
+        const float cutoff = 5f; // 5/255 to 6/255, about 2%.
+        var soft = new CompositionEffectSourceParameter("Soft");
+        float[] threshold = [0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,255, 0,0,0,-cutoff];
+        var core = new Filter(new("921f03d6-641c-47df-852d-b4bb6153ae11"), soft,
+            ["ColorMatrix", "AlphaMode", "ClampOutput"], [threshold, 1u, true]) { Name = "Core" };
+        var fill = Composite(core, new CompositionEffectSourceParameter("Sharp"), SourceIn, "Fill");
+        return Composite(fill, soft, SourceOver, "Output");
+    }
+
     public static Filter Blur(float sigma) => new(new("1feb6d69-2fe6-4ac9-8c58-1d7f93e7a6a5"),
         new CompositionEffectSourceParameter("Input"), ["BlurAmount", "Optimization", "BorderMode"], [sigma, 1u, 1u]);
 
@@ -310,8 +386,14 @@ sealed class Filter(Guid effect, IGraphicsEffectSource input, string[] names, ob
         try { Marshal.ThrowExceptionForHR(Marshal.QueryInterface(p, in id, out value)); }
         finally { Marshal.Release(p); }
     }
-    public void GetSource(uint index, out nint source) => source = MarshalInterface<IGraphicsEffectSource>.FromManaged(input);
-    public void GetSourceCount(out uint count) => count = 1;
+    public void GetSource(uint index, out nint source) =>
+        source = MarshalInterface<IGraphicsEffectSource>.FromManaged(index switch
+        {
+            0 => input,
+            1 when second != null => second,
+            _ => throw new ArgumentOutOfRangeException(nameof(index))
+        });
+    public void GetSourceCount(out uint count) => count = second == null ? 1u : 2u;
     public CustomQueryInterfaceResult GetInterface(ref Guid iid, out nint ppv)
     {
         ppv = 0;

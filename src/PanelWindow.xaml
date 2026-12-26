@@ -109,10 +109,19 @@
       <Grid Style="{StaticResource Row}"><TextBlock Text="歌词颜色"/><StackPanel x:Name="ColorsRow" HorizontalAlignment="Right" Orientation="Horizontal"/></Grid>
       <Grid Style="{StaticResource Row}"><TextBlock Text="歌词动效"/>
        <ComboBox x:Name="WordStyle" Width="158" HorizontalAlignment="Right" VerticalAlignment="Center" FontSize="12" AutomationProperties.Name="歌词动效">
-        <ComboBoxItem Content="轻雾淡入" ToolTip="有逐词时间时跟随演唱，否则在前半句内逐字浮现"/>
+        <ComboBoxItem Content="轻雾淡入" ToolTip="有逐词时间时跟随演唱，否则按句间隔估算逐字进度"/>
         <ComboBoxItem Content="经典高亮" ToolTip="仅有逐词时间时使用原来的进度高亮"/>
         <ComboBoxItem Content="整行显示" ToolTip="始终显示完整句子"/>
        </ComboBox>
+      </Grid>
+      <Grid x:Name="MotionRow" Style="{StaticResource Row}">
+       <TextBlock Text="逐字效果"/>
+       <Border Width="205" Height="32" Background="#19808090" CornerRadius="9" HorizontalAlignment="Right">
+        <UniformGrid Columns="2" TextElement.FontSize="12">
+         <RadioButton x:Name="FlowMotion" Style="{StaticResource Tab}" Content="五字流动缩放" ToolTip="唱到的字放大，前后各两个字跟着逐渐缩放"/>
+         <RadioButton x:Name="LiftMotion" Style="{StaticResource Tab}" Content="单字抬升" ToolTip="只抬起当前唱到的字，保持原字号"/>
+        </UniformGrid>
+       </Border>
       </Grid>
       <Grid Style="{StaticResource Row}"><TextBlock Text="显示下一句"/><CheckBox x:Name="NextBox" Style="{StaticResource Switch}"/></Grid>
       <Grid Style="{StaticResource Row}"><TextBlock Text="换句动画"/><CheckBox x:Name="AnimateBox" Style="{StaticResource Switch}"/></Grid>
